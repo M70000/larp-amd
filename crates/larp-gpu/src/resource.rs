@@ -1301,7 +1301,7 @@ fn evented_from_creation(this: This, kind: Creation) {
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &p)| p)
@@ -2066,7 +2066,7 @@ fn shape_of(
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2840,7 +2840,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &r)| r)
@@ -2931,7 +2931,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &p)| p)
@@ -3018,8 +3018,8 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3113,7 +3113,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    // Fast path: shared read lock for the 99.9% already-cached placed texture hit.
+    #[cfg(not(feature = "diagnostics"))]
+    if let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+        return Some(r as This);
+    }
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
