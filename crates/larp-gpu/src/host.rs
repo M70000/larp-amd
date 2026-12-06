@@ -13407,13 +13407,6 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
-            // one (same size as the back buffer only when copied whole; else generation pauses for the frame).
-            if whole {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
-            } else {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATES(0x40 | 0x80), [own.0, own.1]);
-            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -13423,6 +13416,9 @@ impl Host {
                 *state = next;
             };
             if whole {
+                // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the
+                // HUD-less one (same size as the back buffer).
+                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
@@ -13430,6 +13426,11 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // XeSS frame generation requires the HUD-less color resource to match the swap chain back buffer
+                    // resolution (`[width, height]`). Now that the first plane is drawn to `back` (before any
+                    // interface planes in `over`), tag `back` here; `RV_ONLY_NOW` snapshots it immediately on `list`
+                    // and restores it to `RENDER_TARGET` for the interface planes that follow.
+                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
