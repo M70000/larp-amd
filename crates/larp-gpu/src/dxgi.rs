@@ -219,18 +219,41 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+/// The size of the display the console reports: the host's own desktop size,
+/// so a 1080p panel is given a 1080p mode (a console reports the television it
+/// is plugged into: a Series X on a 1080p set lists a 1080p mode). A title that
+/// renders for the mode it is given then draws at the panel's size instead of
+/// 4K, which is what the swap chain, the interface and the fonts follow.
+/// `LARP_DISPLAY_SIZE=1920x1080` overrides it; 3840x2160 when neither is known.
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let size = host_display_size().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
+}
+
+/// The host display's size: `LARP_DISPLAY_SIZE` (`WxH`), else the primary
+/// monitor's, as the system reports it to this DPI-aware process.
+fn host_display_size() -> Option<(u32, u32)> {
+    if let Ok(text) = std::env::var("LARP_DISPLAY_SIZE") {
+        let text = text.trim().to_ascii_lowercase();
+        let (width, height) = text.split_once('x')?;
+        return Some((width.trim().parse().ok()?, height.trim().parse().ok()?));
+    }
+    // SAFETY: two metric reads; no pointer is passed.
+    let (width, height) = unsafe {
+        (
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+            ),
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+            ),
+        )
+    };
+    (width > 0 && height > 0).then(|| (width as u32, height as u32))
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks
