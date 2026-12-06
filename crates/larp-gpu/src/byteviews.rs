@@ -111,15 +111,15 @@ fn element_view_end(first: u64, count: u32, element: u64) -> u64 {
         .saturating_mul(element)
 }
 
-/// A sanitized null buffer SRV description (`FirstElement = 0`, `NumElements = 1`)
-/// preserving `Format`, `ViewDimension`, `Shader4ComponentMapping`,
-/// `StructureByteStride`, and `Flags` (matching `descriptor/host.rs`).
+/// A sanitized null buffer SRV description (`FirstElement = 0`, `NumElements = 1`,
+/// `ViewDimension = D3D12_SRV_DIMENSION_BUFFER`) preserving `Format`,
+/// `Shader4ComponentMapping`, `StructureByteStride`, and `Flags` (matching `descriptor/host.rs`).
 fn null_buffer_srv_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
-        ViewDimension: desc.ViewDimension,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: desc.Shader4ComponentMapping,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_SRV {
@@ -132,13 +132,14 @@ fn null_buffer_srv_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_
     }
 }
 
-/// Builds a byte-offset buffer SRV description, returning `None` if either
-/// `FirstElement * element` or `NumElements * element` overflows `u64`.
+/// Builds a byte-offset buffer SRV description, returning `None` if `FirstElement * element`,
+/// `NumElements * element`, or `offset + size` overflows `u64`.
 fn byte_offset_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Option<Desc> {
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
     let offset = view.FirstElement.checked_mul(element)?;
     let size = u64::from(view.NumElements).checked_mul(element)?;
+    offset.checked_add(size)?;
     Some(Desc {
         format: desc.Format,
         dimension: BYTE_OFFSET,
@@ -298,7 +299,7 @@ mod tests {
             ),
             make_buffer_srv_desc(
                 DXGI_FORMAT_R32G32B32A32_FLOAT,
-                0x1234,
+                0x0053,
                 0x1000_0000,
                 512,
                 0,
@@ -319,13 +320,27 @@ mod tests {
             let null = null_buffer_srv_desc(&orig);
             let null_view = unsafe { null.Anonymous.Buffer };
             assert_eq!(null.Format, orig.Format);
-            assert_eq!(null.ViewDimension, orig.ViewDimension);
+            assert_eq!(null.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
             assert_eq!(null.Shader4ComponentMapping, orig.Shader4ComponentMapping);
             assert_eq!(null_view.FirstElement, 0);
             assert_eq!(null_view.NumElements, 1);
             assert_eq!(null_view.StructureByteStride, orig_view.StructureByteStride);
             assert_eq!(null_view.Flags, orig_view.Flags);
         }
+
+        let mut non_buffer = make_buffer_srv_desc(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0x4000_0000,
+            64,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        non_buffer.ViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
+        assert_eq!(
+            null_buffer_srv_desc(&non_buffer).ViewDimension,
+            D3D12_SRV_DIMENSION_BUFFER
+        );
     }
 
     #[test]
@@ -366,5 +381,15 @@ mod tests {
             D3D12_BUFFER_SRV_FLAG_NONE,
         );
         assert!(byte_offset_desc(&count_overflow, u64::MAX / 2 + 1).is_none());
+
+        let range_overflow = make_buffer_srv_desc(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4,
+            2,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        assert!(byte_offset_desc(&range_overflow, 4).is_none());
     }
 }
