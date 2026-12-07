@@ -580,7 +580,7 @@ fn dedup_line(frames: f64) {
     if compared == 0 {
         return;
     }
-    tracing::info!(
+    tracing::debug!(
         "fed heap dedup per frame: {:.1} large ranges, {:.2} MB announced, {:.2} MB sent ({:.1}%); kept ranges forgotten by \
          other copies {:.2}; sent whole for a copy queued while compared {:.2}",
         compared as f64 / frames,
