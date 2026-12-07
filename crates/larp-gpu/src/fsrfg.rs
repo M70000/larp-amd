@@ -636,7 +636,8 @@ impl Drop for Context {
         let Some(api) = ffx::api() else { return };
         // Every list of ours that named the context has run.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) } };
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
