@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_set_frame(heaps: *mut c_void, frame: u32);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -188,4 +189,12 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Notifies D3D12MA of the current frame index once per frame.
+pub(crate) fn note_frame(frame: u64) {
+    if let Some(a) = ALLOCATOR.get().and_then(Option::as_ref) {
+        // SAFETY: live allocator; SetCurrentFrameIndex is thread-safe.
+        unsafe { larp_d3d12ma_set_frame(a.0, frame as u32) };
+    }
 }
