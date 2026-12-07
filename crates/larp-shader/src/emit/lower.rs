@@ -326,6 +326,10 @@ struct Lower<'a> {
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    /// Preferred resource instruction and first dword for each descriptor load.
+    descriptor_uses: std::cell::OnceCell<HashMap<Site, (Site, u8)>>,
+    /// First equivalent scalar load which supplies a resource descriptor.
+    descriptor_twins: std::cell::OnceCell<HashMap<(Address, &'static str), (Site, u8)>>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
@@ -3119,6 +3123,8 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            descriptor_uses: Default::default(),
+            descriptor_twins: Default::default(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
@@ -8624,22 +8630,27 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
-        };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
+        let uses = self.descriptor_uses.get_or_init(|| {
+            let mut uses = HashMap::new();
+            // The first non-scalar use wins. A scalar load is the fallback
+            // only when no image or buffer instruction uses that descriptor.
+            for scalar in [false, true] {
+                for d in &x.res.descriptors {
+                    if d.role != Role::Resource
+                        || matches!(x.p.blocks[d.site.0].insts[d.site.1].fields, Fields::Smem { .. }) != scalar
+                    {
+                        continue;
+                    }
+                    for leaf in d.source.leaves() {
+                        if let Source::Loaded { load, first } = *leaf {
+                            uses.entry(load).or_insert((d.site, first));
+                        }
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |of: Site| uses.get(&of).copied();
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -8650,12 +8661,17 @@ impl<'a> Lower<'a> {
         let address = self.scalar.get(&site).copied();
         let twin = || {
             let a = address?;
-            let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
-                .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
+            let twins = self.descriptor_twins.get_or_init(|| {
+                let mut twins = HashMap::new();
+                for &(s, address) in &x.res.scalar {
+                    if let Some(u) = use_of(s) {
+                        let name = x.p.blocks[s.0].insts[s.1].name();
+                        twins.entry((address, name)).or_insert(u);
+                    }
+                }
+                twins
+            });
+            twins.get(&(a, inst.name())).copied()
         };
         let use_at = use_of(site).or_else(twin);
         let (first, src, props, image, uav, used) = if let Some((at, first)) = use_at {

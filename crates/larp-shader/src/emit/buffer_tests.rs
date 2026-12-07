@@ -287,7 +287,16 @@ mod gpu {
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            // Run the public path as a reference, then exercise the path
+            // that reuses the ordinary analysis. Keep the handle and branch
+            // observations of just the latter for the checks below.
+            let prior_handles = super::super::shader::HEAP_HANDLES.take();
+            let prior_widened = super::super::WIDENED.get();
+            let reference = super::super::emit(&c, &native, &p, &st, &io, &res).expect("reference emit");
+            super::super::shader::HEAP_HANDLES.set(prior_handles);
+            super::super::WIDENED.set(prior_widened);
+            let shader = super::super::emit_analyzed(&c, &native, &p, &st, &io, &res, true).expect("emit");
+            assert_eq!(shader, reference);
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");

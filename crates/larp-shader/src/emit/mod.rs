@@ -679,7 +679,7 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    emit(c, native, p, &st, &io, &res)
+    emit_analyzed(c, native, p, &st, &io, &res, true)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -691,13 +691,27 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_analyzed(c, native, p, st, io, res, false)
+}
+
+// Only the translation entry point knows that these are the ordinary
+// per-lane analyses. Public emit also accepts caller-supplied analyses.
+fn emit_analyzed(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    ordinary_analysis: bool,
+) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+        match emit_forms(c, native, p, st, io, res, ordinary_analysis) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res, ordinary_analysis))
             }
             r => r,
         }
@@ -712,6 +726,7 @@ fn emit_forms(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    ordinary_analysis: bool,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
@@ -931,10 +946,16 @@ fn emit_forms(
     // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
     // blocks).
     let original = match original {
-        Err(ShaderError::Unsupported { what, .. })
+        Err(error @ ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            // LANE_MASK does not enter the other retry paths. Its NEEDS
+            // still describes the original emission, exactly the first
+            // iteration of widening with an empty set of wave-wide branches.
+            // The special local-waves attempt can leave unrelated NEEDS.
+            let first = (ordinary_analysis && by_hash::rule(c) != Some(by_hash::Rule::LocalWaves))
+                .then_some((st, res, error));
+            let again = widen_after(c, native, p, false, first);
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
@@ -997,6 +1018,16 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_after(c, native, p, per_lane_resources, None)
+}
+
+fn widen_after(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    first: Option<(&structure::Structured, &resource::Resources, ShaderError)>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1008,6 +1039,17 @@ fn widen(
         _ => return Err(NOT),
     }
     let mut wide = std::collections::HashSet::new();
+    if let Some((st, res, error)) = first {
+        let needs = lower::take_needs();
+        if !needs.is_empty() {
+            wide.extend(lower::branches_around_of(p, st, res, &needs).unwrap_or_default());
+        }
+        if wide.is_empty() {
+            #[cfg(test)]
+            WIDENED.set(0);
+            return Err(error);
+        }
+    }
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
