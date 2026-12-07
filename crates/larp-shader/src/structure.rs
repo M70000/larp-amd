@@ -82,17 +82,15 @@ impl Atom {
     }
 }
 
-/// Keep the hash-chain link with the node it belongs to. Looking up a
-/// colliding node now needs one random access, not two.
-#[derive(Debug, Clone, Copy)]
-struct BddNode(u32, Bool, Bool, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BddNode(u32, Bool, Bool);
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
-    /// (variable, low, high, next hash-chain index); 0 and 1 are constants.
+    /// (variable, low, high); 0 and 1 are constants.
     nodes: Vec<BddNode>,
-    /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
+    /// Linear-probed node IDs with a hash tag in their high bits (zero = empty).
     buckets: Vec<u32>,
     /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
     ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
@@ -146,7 +144,21 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    // Every nonterminal condition code is nonzero, so zero padding is unique.
+    short: Set<(u64, u64)>,
+    long: Set<Box<[u32]>>,
+}
+
+impl Meets {
+    fn short_key(codes: &[u32]) -> Option<(u64, u64)> {
+        let pack = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
+        Some(match *codes {
+            [a, b] => (pack(a, b), 0),
+            [a, b, c] => (pack(a, b), u64::from(c)),
+            [a, b, c, d] => (pack(a, b), pack(c, d)),
+            _ => return None,
+        })
+    }
 }
 
 const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
@@ -173,10 +185,10 @@ impl Bools {
     fn new() -> Self {
         Bools {
             nodes: vec![
-                BddNode(TERMINAL, Bool::FALSE, Bool::FALSE, u32::MAX),
-                BddNode(TERMINAL, Bool::TRUE, Bool::TRUE, u32::MAX),
+                BddNode(TERMINAL, Bool::FALSE, Bool::FALSE),
+                BddNode(TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            buckets: vec![u32::MAX; 256],
+            buckets: vec![0; 512],
             ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: Vec::new(),
             born: Vec::new(),
@@ -187,9 +199,9 @@ impl Bools {
 
     fn clear(&mut self) {
         self.nodes.clear();
-        self.nodes.push(BddNode(TERMINAL, Bool::FALSE, Bool::FALSE, u32::MAX));
-        self.nodes.push(BddNode(TERMINAL, Bool::TRUE, Bool::TRUE, u32::MAX));
-        self.buckets.fill(u32::MAX);
+        self.nodes.push(BddNode(TERMINAL, Bool::FALSE, Bool::FALSE));
+        self.nodes.push(BddNode(TERMINAL, Bool::TRUE, Bool::TRUE));
+        self.buckets.fill(0);
         self.ite_cache.fill(ITE_EMPTY);
         self.atoms.clear();
         self.born.clear();
@@ -230,7 +242,7 @@ impl Bools {
         if let Some(&r) = memo.get(&x) {
             return r;
         }
-        let BddNode(v, lo, hi, _) = other.nodes[x.0 as usize];
+        let BddNode(v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import(other, lo, memo);
         let hi = self.import(other, hi, memo);
         let var = self.ids[&other.atoms[v as usize]];
@@ -243,7 +255,7 @@ impl Bools {
     /// The atom tested at the top of `b` and the results when it is false
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
-        let BddNode(v, lo, hi, _) = self.nodes[b.0 as usize];
+        let BddNode(v, lo, hi) = self.nodes[b.0 as usize];
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
@@ -259,7 +271,7 @@ impl Bools {
         let mut have: Set<u32> = Set::default();
         let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
-            let BddNode(v, lo, hi, _) = self.nodes[b.0 as usize];
+            let BddNode(v, lo, hi) = self.nodes[b.0 as usize];
             if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
@@ -283,48 +295,65 @@ impl Bools {
     fn grow_buckets(&mut self) {
         let new_len = self.buckets.len() * 2;
         self.buckets.clear();
-        self.buckets.resize(new_len, u32::MAX);
+        self.buckets.resize(new_len, 0);
         let mask = new_len - 1;
-        for idx in 2..self.nodes.len() {
-            let BddNode(v, lo, hi, _) = self.nodes[idx];
-            let b = hash_node(v, lo, hi) & mask;
-            self.nodes[idx].3 = self.buckets[b];
-            self.buckets[b] = idx as u32;
+        for (index, &BddNode(v, lo, hi)) in self.nodes.iter().enumerate().skip(2) {
+            let hash = hash_node(v, lo, hi);
+            let mut slot = hash & mask;
+            while self.buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = Self::tag(hash) | index as u32;
         }
-        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
-            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
-            self.ite_cache.clear();
-            self.ite_cache.resize(new_ite, ITE_EMPTY);
-        }
+    }
+
+    // IDs use at most 21 bits. Check the tag before fetching a node from
+    // the (much larger) node array. The ID is always nonzero in this table.
+    fn tag(hash: usize) -> u32 {
+        (hash >> 11) as u32 & !(MAX_NODES as u32 - 1)
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        let h = hash_node(v, lo, hi);
-        let mask = self.buckets.len() - 1;
-        let mut cur = self.buckets[h & mask];
-        while cur != u32::MAX {
-            let entry = self.nodes[cur as usize];
-            if entry.0 == v && entry.1 == lo && entry.2 == hi {
-                return Bool(cur);
+        let node = BddNode(v, lo, hi);
+        let hash = hash_node(v, lo, hi);
+        let tag = Self::tag(hash);
+        let mut mask = self.buckets.len() - 1;
+        let mut slot = hash & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == 0 {
+                break;
             }
-            cur = entry.3;
+            let index = entry ^ tag;
+            if index < MAX_NODES as u32 && self.nodes[index as usize] == node {
+                return Bool(index);
+            }
+            slot = (slot + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
+        let index = self.nodes.len();
+        if index == MAX_NODES {
             self.overflow = true;
             return Bool::FALSE;
         }
-        if self.nodes.len() > self.buckets.len() {
+        if index >= self.buckets.len() * 2 / 3 {
             self.grow_buckets();
+            mask = self.buckets.len() - 1;
+            slot = hash & mask;
+            while self.buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
         }
-        let idx = self.nodes.len() as u32;
-        let b = h & (self.buckets.len() - 1);
-        self.nodes.push(BddNode(v, lo, hi, self.buckets[b]));
-        self.buckets[b] = idx;
-        Bool(idx)
+        if index > self.ite_cache.len() / 2 && self.ite_cache.len() < ITE_MAX_LEN {
+            let new_len = self.ite_cache.len() * 2;
+            self.ite_cache.clear();
+            self.ite_cache.resize(new_len, ITE_EMPTY);
+        }
+        self.nodes.push(node);
+        self.buckets[slot] = tag | index as u32;
+        Bool(index as u32)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -336,6 +365,7 @@ impl Bools {
         if node.0 == v { (node.1, node.2) } else { (b, b) }
     }
 
+    #[inline(always)]
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         if f == Bool::TRUE || g == h {
             return g;
@@ -346,6 +376,13 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
+        self.ite_nontrivial(f, g, h)
+    }
+
+    // Keep terminal cofactors in the caller: building the recursive
+    // stack frame only pays for calls that actually need the memo table.
+    #[inline(never)]
+    fn ite_nontrivial(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         let hash = hash_ite(f, g, h);
         let slot_idx = hash & (self.ite_cache.len() - 1);
         let cached = self.ite_cache[slot_idx];
@@ -359,7 +396,7 @@ impl Bools {
         let (h0, h1) = Self::cofactors(hn, h, v);
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
+        let r = if lo == hi { lo } else { self.mk(v, lo, hi) };
         // The recursion can grow the cache; reuse the hash, not the old index.
         let idx = hash & (self.ite_cache.len() - 1);
         self.ite_cache[idx] = (f, g, h, r);
@@ -456,7 +493,19 @@ impl Bools {
             }
         }
         work.truncate(end);
-        if seen.none.contains(&work[at..]) {
+        // A reduced nonterminal has both a true and a false assignment.
+        // This would succeed without recording any failed conjunctions;
+        // every caller immediately returns on its first successful branch.
+        if end == at + 1 {
+            work.truncate(at);
+            return true;
+        }
+        let short = Meets::short_key(&work[at..]);
+        let already_proven = match short {
+            Some(key) => seen.short.contains(&key),
+            None => seen.long.contains(&work[at..]),
+        };
+        if already_proven {
             work.truncate(at);
             return false;
         }
@@ -474,8 +523,12 @@ impl Bools {
                 break;
             }
         }
-        if !found && seen.none.len() < MAX_MEETS {
-            seen.none.insert(work[at..end].into());
+        if !found && seen.short.len() + seen.long.len() < MAX_MEETS {
+            if let Some(key) = short {
+                seen.short.insert(key);
+            } else {
+                seen.long.insert(work[at..end].into());
+            }
         }
         work.truncate(at);
         found
@@ -489,7 +542,7 @@ impl Bools {
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
-        let BddNode(v, lo, hi, _) = self.nodes[b.0 as usize];
+        let BddNode(v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
         }
@@ -508,7 +561,7 @@ impl Bools {
     }
 
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
-        let BddNode(bv, lo, hi, _) = self.nodes[b.0 as usize];
+        let BddNode(bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
         }
@@ -551,7 +604,7 @@ impl Bools {
     /// existentially quantified: what still holds for some value of those atoms.
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
         fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
-            let BddNode(v, lo, hi, _) = s.nodes[b.0 as usize];
+            let BddNode(v, lo, hi) = s.nodes[b.0 as usize];
             if v == TERMINAL {
                 return b;
             }
@@ -569,6 +622,9 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        if b.0 <= Bool::TRUE.0 {
+            return b;
+        }
         let mut memo: Map<Bool, Bool> = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
@@ -1874,6 +1930,60 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 #[cfg(test)]
 mod bdd_tests {
     use super::{Bool, Bools, ITE_INIT_LEN};
+
+    #[test]
+    fn memoized_branch_functions_match_six_variable_truth_tables() {
+        let mut b = Bools::new();
+        let mut cases = vec![(Bool::FALSE, 0u64), (Bool::TRUE, u64::MAX)];
+        for v in 0..6 {
+            let table = (0..64).fold(0u64, |bits, row| bits | (((row >> v) & 1) << row));
+            cases.push((b.mk(v, Bool::FALSE, Bool::TRUE), table));
+        }
+        let mut unique: std::collections::HashMap<_, _> =
+            cases.iter().map(|&(node, bits)| (bits, node)).collect();
+        let mut state = 0x173b4u32;
+        for _ in 0..2048 {
+            let mut pick = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                cases[(state >> 8) as usize % cases.len()]
+            };
+            let (f, ft) = pick();
+            let (g, gt) = pick();
+            let (h, ht) = pick();
+            let node = b.ite(f, g, h);
+            let bits = (ft & gt) | (!ft & ht);
+            assert_eq!(node, *unique.entry(bits).or_insert(node));
+            let mut table = 0u64;
+            for row in 0..64 {
+                let mut actual = node;
+                while actual.0 > 1 {
+                    let super::BddNode(v, low, high) = b.nodes[actual.0 as usize];
+                    actual = if row & (1u64 << v) == 0 { low } else { high };
+                }
+                table |= u64::from(actual.0) << row;
+            }
+            assert_eq!(table, bits);
+            cases.push((node, bits));
+        }
+    }
+
+    #[test]
+    fn short_and_long_conjunctions_keep_the_same_proofs_after_a_reset() {
+        let mut b = Bools::new();
+        for _ in 0..2 {
+            let atoms: Vec<_> = (0..6).map(|v| b.mk(v, Bool::FALSE, Bool::TRUE)).collect();
+            let mut seen = super::Meets::default();
+            for size in 1..=atoms.len() {
+                let mut facts: Vec<_> = atoms[..size].iter().map(|&a| (a, true)).collect();
+                assert!(b.meet_seen(&facts, &mut seen));
+                facts.push((atoms[0], false));
+                assert!(!b.meet_seen(&facts, &mut seen));
+                facts.reverse();
+                assert!(!b.meet_seen(&facts, &mut seen));
+            }
+            b.clear();
+        }
+    }
 
     #[test]
     fn rehash_and_cache_growth_leave_node_numbers_stable() {
