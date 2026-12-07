@@ -212,3 +212,9 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// Advances D3D12MA's internal frame index so its budget/statistics and empty-block
+// tracking stay synchronized with the host frame counter.
+extern "C" void larp_d3d12ma_set_frame(Heaps* heaps, UINT frame) {
+    heaps->allocator->SetCurrentFrameIndex(frame);
+}
