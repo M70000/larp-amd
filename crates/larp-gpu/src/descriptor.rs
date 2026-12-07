@@ -215,6 +215,7 @@ fn mirror(handle: u64, by: host::By) {
 /// (`crate::texevents::slot_returning`: its record names no view, and the
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
+    let _prof = crate::prof::scope(crate::prof::Bucket::DescriptorMirror);
     mirror(handle, host::By::Drain);
 }
 
