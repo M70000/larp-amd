@@ -25,6 +25,69 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+/// Inline stack-backed root constants (zero heap allocation for <= 16 dwords;
+/// transparently spills to `Vec<u32>` if a slot exceeds 16 dwords).
+#[derive(Debug, Clone)]
+enum InlineConstants {
+    Inline { data: [u32; 16], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl InlineConstants {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { data: [0; 16], len: 0 }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { data, len } => &data[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn write_at(&mut self, offset: usize, values: &[u32]) {
+        let end = offset + values.len();
+        match self {
+            Self::Inline { data, len } if end <= 16 => {
+                let cur = *len as usize;
+                if cur < offset {
+                    data[cur..offset].fill(0);
+                }
+                data[offset..end].copy_from_slice(values);
+                if cur < end {
+                    *len = end as u8;
+                }
+            }
+            Self::Inline { data, len } => {
+                let mut v = Vec::with_capacity(end);
+                v.extend_from_slice(&data[..*len as usize]);
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[offset..end].copy_from_slice(values);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => {
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[offset..end].copy_from_slice(values);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for InlineConstants {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -32,7 +95,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(InlineConstants),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -2417,14 +2480,10 @@ impl State {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(InlineConstants::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
+            c.write_at(offset as usize, values);
         }
     }
 
