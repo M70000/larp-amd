@@ -359,14 +359,20 @@ fn unaligned_blocks() -> bool {
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+static SHAPES: std::sync::RwLock<Option<crate::host::FastMap<([u32; 14], u32, bool), Option<Arc<Shape>>>>> =
+    std::sync::RwLock::new(None);
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let _prof = crate::prof::scope(crate::prof::Bucket::TexEvents);
+    if let Some(s) = SHAPES.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(*key, first, handle))) {
         return s.clone();
     }
     let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
+    SHAPES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(crate::host::FastMap::default)
+        .insert((*key, first, handle), made.clone());
     made
 }
 
