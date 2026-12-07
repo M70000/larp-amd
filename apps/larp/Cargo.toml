@@ -22,6 +22,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+mimalloc = { version = "0.1", default-features = false }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
