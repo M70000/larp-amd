@@ -84,14 +84,22 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 impl Api {
-    /// The SDK's `Update`: the mode (and no frame cap), once per frame.
-    fn update(&self, mode: u32) -> HRESULT {
+    fn configure(&self, mode: u32) -> HRESULT {
         let mut data = ApiDataV1::mode(mode);
-        // SAFETY: live interface returned by AmdExtD3DCreateInterface; first word is its vtable;
-        // `data` lives through the call.
+        self.update((&raw mut data).cast())
+    }
+
+    fn pace(&self) -> HRESULT {
+        // AMD's SDK uses a null argument for the input-stage pacing call.
+        self.update(std::ptr::null_mut())
+    }
+
+    fn update(&self, data: *mut c_void) -> HRESULT {
+        // SAFETY: the live driver interface is serialized by GIVING. A non-null
+        // argument points to an ApiDataV1 that lives through this call.
         unsafe {
             let vtbl = *(self.0 as *const *const Vtbl);
-            ((*vtbl).update)(self.0, (&raw mut data).cast())
+            ((*vtbl).update)(self.0, data)
         }
     }
 }
@@ -117,7 +125,7 @@ static GIVEN: AtomicU32 = AtomicU32::new(NONE);
 /// asked for Anti-Lag 2 at that call, which tells a change of the option
 /// from one of frame generation in the log.
 static ASKED: AtomicBool = AtomicBool::new(false);
-/// Frames the driver paced with Anti-Lag 2 on (ticks given [`MODE_ON`]), for the F9 panel.
+/// Successful input-stage pacing calls with Anti-Lag 2 on, for the F9 panel.
 static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How Anti-Lag 2 stands while it is asked for, for the F9 panel.
@@ -195,7 +203,7 @@ fn api(make: bool) -> Option<&'static Api> {
                 .ok_or_else(|| "no host device".to_owned())
                 .and_then(|device| create(&device));
             match &made {
-                Ok(_) => tracing::info!("Anti-Lag 2 active"),
+                Ok(_) => tracing::info!("Anti-Lag 2 interface ready"),
                 Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
             }
             made
@@ -229,7 +237,7 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
         return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
     let api = Api(out);
-    let hr = api.update(MODE_ON);
+    let hr = api.configure(MODE_OFF);
     if hr.is_err() {
         return Err(format!("driver refused Anti-Lag 2 initialization ({hr:?})"));
     }
@@ -238,7 +246,7 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
 
 /// One game tick's start, on the title's update thread, before the tick
 /// reads the pad: on while no frame is generated, told off once when
-/// generation starts. The mode is given at every tick, as the SDK asks.
+/// generation starts. Configure on transitions, then pace at the input boundary.
 ///
 /// Outside the game there is no tick, so the driver is not called there;
 /// the last mode it was given stands. Turning the option off (the menu) is
@@ -262,17 +270,23 @@ pub fn tick_start() {
     }
     // Only a tick that runs Anti-Lag 2 may create the interface: frame
     // generation starting or the option going off uses the one there is.
-    let fresh = run && API.get().is_none();
     let Some(api) = api(run) else {
         return;
     };
-    // An interface made at this tick was given MODE_ON by `create`: that was
-    // this tick's Update, and a second would count as another frame.
-    let hr = if fresh { HRESULT(0) } else { api.update(mode) };
+    if given != mode {
+        let hr = api.configure(mode);
+        if hr.is_err() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: driver refused mode change"));
+            return;
+        }
+    }
+    let hr = api.pace();
     if hr.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
-    } else if given != NONE && run != (given == MODE_ON) {
+        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: driver refused input-stage update"));
+    }
+    if given != mode {
         if wanted != ASKED.load(Relaxed) {
             tracing::info!(on = run, "Anti-Lag 2 {}", if run { "on" } else { "off" });
         } else {
