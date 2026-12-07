@@ -241,8 +241,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let cap = if f.budget >= SHARE_UNDER { f.target() } else { f.budget / 10 * 8 };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
