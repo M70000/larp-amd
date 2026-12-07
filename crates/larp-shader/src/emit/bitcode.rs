@@ -208,6 +208,8 @@ pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
+    /// IDs of small i32 constants, including the common DXIL opcodes.
+    small_i32: Vec<Option<V>>,
     const_ids: HashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
@@ -275,8 +277,18 @@ impl Module {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
+        if let Some(Some(id)) = self.small_i32.get(v as usize) {
+            return *id;
+        }
         let t = self.int(32);
-        self.int_const(t, i64::from(v as i32))
+        let id = self.int_const(t, i64::from(v as i32));
+        if v < 256 {
+            if self.small_i32.is_empty() {
+                self.small_i32.resize(256, None);
+            }
+            self.small_i32[v as usize] = Some(id);
+        }
+        id
     }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
@@ -442,6 +454,17 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
+    /// Reusing a declaration also skips interning its function and pointer types.
+    /// On a signature mismatch the caller still interns both types in the original order.
+    pub fn matches_op(&self, func: V, ret: Ty, opcode_ty: Ty, args: &[V]) -> bool {
+        let V::Func(f) = func else { return false };
+        let TypeDef::Func(r, params) = &self.types[self.funcs[f as usize].ty.0 as usize] else {
+            return false;
+        };
+        *r == ret && params.len() == args.len() + 1 && params[0] == opcode_ty
+            && params[1..].iter().copied().eq(args.iter().map(|&a| self.type_of(a)))
+    }
+
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
             panic!("call of a non-function")
@@ -1608,6 +1631,39 @@ mod tests {
                 other => panic!("expected Phi, got {other:?}"),
             }
             assert!(!m.write().is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod declaration_cache_tests {
+    use super::*;
+
+    #[test]
+    fn opcode_declaration_checks_return_type_and_all_parameters() {
+        let mut m = Module::default();
+        let word = m.int(32);
+        let float = m.float();
+        let signature = m.func_ty(float, vec![word, word, float]);
+        let func = m.function("dx.op.test.f32", signature, None, false);
+        let integer_arg = m.i32(3);
+        let float_arg = m.f32(0);
+        let args = [integer_arg, float_arg];
+        assert!(m.matches_op(func, float, word, &args));
+        assert!(!m.matches_op(func, word, word, &args));
+        assert!(!m.matches_op(func, float, float, &args));
+        assert!(!m.matches_op(func, float, word, &[float_arg, integer_arg]));
+        assert!(!m.matches_op(func, float, word, &[integer_arg]));
+    }
+
+    #[test]
+    fn cached_integers_use_the_original_constant_ids() {
+        let mut m = Module::default();
+        let word = m.int(32);
+        for value in [0_u32, 1, 255, 256, u32::MAX] {
+            let existing = m.int_const(word, i64::from(value as i32));
+            assert_eq!(m.i32(value), existing);
+            assert_eq!(m.i32(value), existing);
         }
     }
 }

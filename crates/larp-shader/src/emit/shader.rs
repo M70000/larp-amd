@@ -296,6 +296,8 @@ pub fn view_title_limit() -> u32 {
 
 pub(crate) struct Shader {
     pub m: Module,
+    /// Overloaded DXIL declarations already used by this shader.
+    op_decls: std::collections::HashMap<String, V>,
     pub t: Types,
     pub pixel: bool,
     pub inputs: Vec<SigElement>,
@@ -385,6 +387,7 @@ impl Shader {
         let entry = m.new_block();
         Shader {
             m,
+            op_decls: Default::default(),
             t: Types {
                 void,
                 i1,
@@ -509,15 +512,25 @@ impl Shader {
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let cached = self.op_decls.get(name).copied();
+        let f = match cached {
+            Some(f) if self.m.matches_op(f, ret, self.t.i32, args) => f,
+            _ => {
+                let mut params = Vec::with_capacity(args.len() + 1);
+                params.push(self.t.i32);
+                params.extend(args.iter().map(|&a| self.m.type_of(a)));
+                let fty = self.m.func_ty(ret, params);
+                self.m.ptr(fty);
+                let f = self.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+                if cached.is_none() {
+                    self.op_decls.insert(name.to_owned(), f);
+                }
+                f
+            }
+        };
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
