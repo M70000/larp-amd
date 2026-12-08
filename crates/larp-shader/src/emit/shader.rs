@@ -501,7 +501,10 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && self.m.u32_upper_bound(args[at], 5) > most
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();

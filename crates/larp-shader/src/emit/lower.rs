@@ -164,6 +164,33 @@ pub(super) fn mesh_counts_exact() -> bool {
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
 const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
 
+/// Comparison with the encoding of positive infinity for a fixed class mask.
+fn magnitude_class_predicate(mask: i64) -> Option<u8> {
+    match mask & 0x3ff {
+        0x204 => Some(pred::EQ),   // either infinity
+        0x1fb => Some(pred::NE),   // everything except infinity
+        0x003 => Some(pred::IUGT), // either NaN class
+        0x3fc => Some(pred::IULE), // ordered
+        0x1f8 => Some(pred::IULT), // finite
+        0x207 => Some(pred::IUGE), // infinite or NaN
+        _ => None,
+    }
+}
+
+/// Byte bias of a host raw view and an inclusive bound on that bias.
+#[derive(Clone, Copy)]
+struct ViewShift {
+    bytes: V,
+    maximum: u32,
+}
+
+/// Split the reciprocal into an exact binary scale and its small remainder.
+pub(super) fn norm_scales(w: u32) -> (f32, f32) {
+    let n = 1u32 << w;
+    let high = 1.0 / f64::from(n);
+    (high as f32, (high / f64::from(n - 1)) as f32)
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -339,7 +366,7 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    shifts: HashMap<(usize, Site, u8), ViewShift>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -8866,8 +8893,8 @@ impl<'a> Lower<'a> {
                     && let Some(shift) = self.view_shift(&src)?
                 {
                     let i32t = self.s.t.i32;
-                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
-                    n = self.s.m.bin(c, Bin::Sub, most, shift);
+                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift.bytes]);
+                    n = self.s.m.bin(c, Bin::Sub, most, shift.bytes);
                 }
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
@@ -9131,142 +9158,20 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
-    ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
-    /// which take [`Self::exact_norm`]. The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
+    /// Convert a normalized code to the nearest float without a division.
+    /// Split 1/(2^w - 1) into 2^-w and a small remainder. The first
+    /// product is exact. Contracting either product into the final add
+    /// gives the same answer for all codes up to 16 bits (buffer_tests).
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
-        }
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-        }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let (high, low) = norm_scales(w);
+        let x = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+        let hi = self.s.m.f32(high.to_bits());
+        let lo = self.s.m.f32(low.to_bits());
+        let whole = self.s.m.bin(c, Bin::Mul, x, hi);
+        let tail = self.s.m.bin(c, Bin::Mul, x, lo);
+        let q = self.s.m.bin(c, Bin::Add, whole, tail);
+        self.as_int(q)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -9994,7 +9899,7 @@ impl<'a> Lower<'a> {
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
-    fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    fn view_shift(&mut self, src: &Source) -> Result<Option<ViewShift>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
@@ -10020,13 +9925,18 @@ impl<'a> Lower<'a> {
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    fn listed_shift(&mut self, src: &Source, index: V) -> ViewShift {
         if !self.through_tables(src, false) {
-            return self.shift_at(index);
+            // The host writes raw_window's alignment correction or the
+            // acceleration structure marker into SLOT_SHIFTS.
+            return ViewShift { bytes: self.shift_at(index), maximum: super::shader::SHIFT_STRUCTURE };
         }
         let (in_heap, _, offset) = self.in_heap(index);
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let bytes = self.s.m.select(self.cur, in_heap, offset, shift);
+        // A missing table can address other words in the bound scratch chunk.
+        // The low 28 bits of every tagged word are a byte offset in units of 16.
+        ViewShift { bytes, maximum: 0xffff_fff0 }
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -10061,11 +9971,15 @@ impl<'a> Lower<'a> {
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
-    fn shifted(&mut self, off: V, shift: V) -> V {
+    fn shifted(&mut self, off: V, shift: ViewShift) -> V {
         let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        self.s.m.host_u32_bound(shift.bytes, shift.maximum);
+        let biased = self.s.m.bin(c, Bin::Add, off, shift.bytes);
+        if self.s.m.u32_upper_bound(off, 5) <= u32::MAX - shift.maximum {
+            return biased;
+        }
+        // An unsigned sum is below either operand exactly when it wraps.
+        self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[off, biased])
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -12514,6 +12428,21 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                // With every bit set, the population is the length of the
+                // prefix in this half. Adjacent low and high counts then add
+                // to the lane number (up to 64) without building either mask.
+                if self.s.m.int_value(a).is_some_and(|n| n as u32 == u32::MAX) {
+                    let k32 = k(self, 32);
+                    let low = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k32]);
+                    let count = if name == "v_mbcnt_lo_u32_b32" {
+                        low
+                    } else {
+                        let k64 = k(self, 64);
+                        let all = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k64]);
+                        self.s.m.bin(c, Bin::Sub, all, low)
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, count, b));
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -12537,6 +12466,62 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(name),
         })
+    }
+
+    /// Common class masks treat both signs alike. In unsigned magnitude order
+    /// every finite encoding comes before infinity, followed by all NaNs.
+    fn class_test(&mut self, x: V, mask: V, f16: bool) -> V {
+        let c = self.cur;
+        if let Some(predicate) = self.s.m.int_value(mask).and_then(magnitude_class_predicate) {
+            let magnitude = self.s.m.i32(if f16 { 0x7fff } else { 0x7fff_ffff });
+            let infinity = self.s.m.i32(if f16 { 0x7c00 } else { 0x7f80_0000 });
+            let bits = self.s.m.bin(c, Bin::And, x, magnitude);
+            return self.s.m.cmp(c, predicate, bits, infinity);
+        }
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+            (10, 15, 0x1F, 0x03FF, 0x0200)
+        } else {
+            (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+        };
+        let (k_exp, k_sign, k_emax, mant, quiet) = (
+            k(self, exp_sh),
+            k(self, sign_sh),
+            k(self, exp_mask),
+            k(self, mant_mask),
+            k(self, quiet_bit),
+        );
+        let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+        let e = self.s.m.bin(c, Bin::And, e, k_emax);
+        let m = self.s.m.bin(c, Bin::And, x, mant);
+        let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+        let zero = k(self, 0);
+        let (e0, emax) = (
+            self.s.m.cmp(c, pred::EQ, e, zero),
+            self.s.m.cmp(c, pred::EQ, e, k_emax),
+        );
+        let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+        let q = self.s.m.bin(c, Bin::And, x, quiet);
+        let q = self.s.m.cmp(c, pred::NE, q, zero);
+        // Positive classes 6-9; negative ones are 11 minus those.
+        let (normal, inf, zero_c, denorm) =
+            (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+        let t = self.s.m.select(c, m0, zero_c, denorm);
+        let t = self.s.m.select(c, e0, t, normal);
+        let t = self.s.m.select(c, emax, inf, t);
+        let eleven = k(self, 11);
+        let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+        let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+        let t = self.s.m.select(c, is_neg, mirrored, t);
+        let (one, snan) = (k(self, 1), k(self, 0));
+        let nan_class = self.s.m.select(c, q, one, snan);
+        let yes = self.s.m.bool(true);
+        let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+        let nan = self.s.m.bin(c, Bin::And, nan, emax);
+        let t = self.s.m.select(c, nan, nan_class, t);
+        let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        self.s.m.cmp(c, pred::NE, bit, zero)
     }
 
     fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
@@ -12566,50 +12551,7 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
-                } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                self.class_test(x, mask, f16)
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
@@ -15328,4 +15270,38 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[test]
+fn magnitude_predicates_select_the_guest_classes() {
+    for bits in 0..=u16::MAX {
+        let magnitude = bits & 0x7fff;
+        let negative = bits >> 15 != 0;
+        let exponent = magnitude >> 10;
+        let fraction = magnitude & 0x03ff;
+        let class = match (exponent, fraction, negative) {
+            (31, 0, true) => 2,
+            (31, 0, false) => 9,
+            (31, f, _) => u32::from(f & 0x0200 != 0),
+            (0, 0, true) => 5,
+            (0, 0, false) => 6,
+            (0, _, true) => 4,
+            (0, _, false) => 7,
+            (_, _, true) => 3,
+            (_, _, false) => 8,
+        };
+        for mask in [0x204, 0x1fb, 0x003, 0x3fc, 0x1f8, 0x207] {
+            let matches = match magnitude_class_predicate(mask | !0x3ff).unwrap() {
+                pred::EQ => magnitude == 0x7c00,
+                pred::NE => magnitude != 0x7c00,
+                pred::IUGT => magnitude > 0x7c00,
+                pred::IULE => magnitude <= 0x7c00,
+                pred::IULT => magnitude < 0x7c00,
+                pred::IUGE => magnitude >= 0x7c00,
+                other => panic!("unexpected comparison {other}"),
+            };
+            assert_eq!(matches, mask & (1 << class) != 0);
+        }
+    }
+    assert!(magnitude_class_predicate(1).is_none());
 }
