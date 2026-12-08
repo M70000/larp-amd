@@ -31,10 +31,11 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+pub(crate) const ARENA_BYTES: usize = ARENA as usize;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
-
+/// Keep spare arenas warm for 30 s to avoid 5-second destroy/recreate hitches.
+const IDLE_MS: u64 = 30_000;
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {

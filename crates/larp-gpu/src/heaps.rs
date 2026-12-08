@@ -85,11 +85,17 @@ fn heap_size(kind: Kind) -> u64 {
 }
 
 /// How long a kind's spare heap may stay empty before it is released
-/// (`LARP_HEAP_SPARE_SECS`, 5 by default; `0` keeps it, as before).
+/// (`LARP_HEAP_SPARE_SECS`, 30 by default; `0` keeps it, as before).
+///
+/// 30 s, not the 5 s it was: a 64 MiB heap made and let go again costs the
+/// driver a `D3DKMTDestroyAllocation` and the next one a fresh
+/// `CreateHeap`, and the title's bursts of placed buffers come and go on the
+/// order of tens of seconds. Released on the presenting thread's once-a-second
+/// housekeeping, a heap drop is a frame's worth of stall all by itself.
 fn spare_secs() -> u64 {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SECS.get_or_init(|| {
-        std::env::var("LARP_HEAP_SPARE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5)
+        std::env::var("LARP_HEAP_SPARE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30)
     })
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -167,6 +173,11 @@ impl Heap {
         self.free_bytes == self.size
     }
 }
+
+// SAFETY: D3D12 heaps are free-threaded. A released heap has every piece free,
+// so nothing writes through `span`'s mapping any more, and dropping it on
+// another thread only releases the driver objects.
+unsafe impl Send for Heap {}
 
 #[derive(Default)]
 struct Pool {
@@ -404,10 +415,17 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 
 /// Releases a heap taken out of its pool, with no lock held: the host's
 /// release of the heap.
+///
+/// Handed to `larp-reaper` rather than dropped here: this runs on whichever
+/// thread gave the last piece back — in `second`, the thread that presents —
+/// and dropping a 64 MiB `ID3D12Heap` there is a `D3DKMTDestroyAllocation`
+/// that stalls the frame it lands in.
 fn release(kind: usize, h: Heap) {
     crate::hostmem::heap_of_pieces_gone(KIND_OF[kind].place(), h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
-    drop(h);
+    // No byte weight: the reaper's budget is the PC's memory of the buffers it
+    // holds, and a heap is a driver object, not RAM.
+    crate::host::reap_now(0, h);
 }
 
 /// Once a second: releases each kind's spare heap that has stayed empty for
