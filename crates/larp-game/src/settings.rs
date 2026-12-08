@@ -76,6 +76,8 @@ pub enum Target {
     /// The layer's status of the game (compiling shaders, loading, in menus,
     /// away) after the second line: 0 off, 1 on.
     DiscordStatus,
+    /// A button under the presence that opens larp-amd's GitHub page: 0 off, 1 on.
+    DiscordButtons,
     /// The texts the title's interface makes, written down to find where the
     /// title names its districts and missions (`larp_hle::discord`): 0 off, 1 on.
     DiscordLearn,
@@ -106,6 +108,7 @@ impl Target {
             Target::DiscordLine { second: true } => Some("story mode"),
             Target::DiscordTimer => Some("on"),
             Target::DiscordStatus => Some("on"),
+            Target::DiscordButtons => Some("on"),
             Target::DiscordLearn => Some("off"),
         }
     }
@@ -132,6 +135,7 @@ impl Target {
             | Target::DiscordLine { .. }
             | Target::DiscordTimer
             | Target::DiscordStatus
+            | Target::DiscordButtons
             | Target::DiscordLearn => false,
         }
     }
@@ -694,6 +698,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "Status",
         about: "After the second line: compiling shaders (with the progress), loading, in menus, or away while the game's window is in the background. Nothing while you play.",
         target: Target::DiscordStatus,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "discord_buttons",
+        page: Page::Discord,
+        label: "GitHub button",
+        about: "A \"larp-amd on GitHub\" button under the presence, for others who see it (Discord does not show your own buttons to you).",
+        target: Target::DiscordButtons,
         choices: SWITCH,
         when: When::Now,
         env: None,

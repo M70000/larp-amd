@@ -275,6 +275,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::DiscordRpc
         | Target::DiscordTimer
         | Target::DiscordStatus
+        | Target::DiscordButtons
         | Target::DiscordLearn
         | Target::DiscordLine { .. } => match text.trim() {
             "0" => Some(0.0),
@@ -328,6 +329,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DiscordRpc => crate::discord::set_enabled(value != Some(0.0)),
         Target::DiscordTimer => crate::discord::set_timer(value != Some(0.0)),
         Target::DiscordStatus => crate::discord::set_status_shown(value != Some(0.0)),
+        Target::DiscordButtons => crate::discord::set_buttons(value != Some(0.0)),
         Target::DiscordLearn => crate::discord::set_learn(value == Some(1.0)),
         Target::DiscordLine { second } => crate::discord::set_line(
             second,
@@ -393,6 +395,7 @@ fn ours_status(target: Target) -> String {
         Target::DiscordLearn => crate::discord::learn_status(),
         Target::DiscordStatus => crate::discord::game_status(),
         Target::DiscordTimer
+        | Target::DiscordButtons
         | Target::Language
         | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
@@ -770,6 +773,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DiscordLine { .. }
             | Target::DiscordTimer
             | Target::DiscordStatus
+            | Target::DiscordButtons
             | Target::DiscordLearn => None,
         }
     }
@@ -818,6 +822,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DiscordLine { .. }
             | Target::DiscordTimer
             | Target::DiscordStatus
+            | Target::DiscordButtons
             | Target::DiscordLearn => {}
         }
     }

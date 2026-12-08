@@ -78,6 +78,11 @@ pub fn set_timer(on: bool) {
     change(|c| c.timer = on);
 }
 
+/// Whether the presence carries the GitHub button.
+pub fn set_buttons(on: bool) {
+    change(|c| c.buttons = on);
+}
+
 /// Whether the game's status goes after the second line.
 pub fn set_status_shown(on: bool) {
     change(|c| c.status = on);

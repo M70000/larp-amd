@@ -58,6 +58,8 @@ pub struct Config {
     pub timer: bool,
     /// The game's status ([`Info::status`]) after the second line.
     pub status: bool,
+    /// The GitHub button ([`BUTTON_URL`]).
+    pub buttons: bool,
     /// The custom texts of the first and second line.
     pub details_text: String,
     pub state_text: String,
@@ -74,6 +76,7 @@ impl Default for Config {
             state: Line::StoryMode,
             timer: true,
             status: true,
+            buttons: true,
             details_text: String::new(),
             state_text: String::new(),
             image: DEFAULT_IMAGE.to_owned(),
@@ -83,6 +86,10 @@ impl Default for Config {
 
 /// The large picture's default asset key.
 pub const DEFAULT_IMAGE: &str = "logo";
+/// The button under the presence (Discord: label 1 to 32 characters, an
+/// http(s) URL up to 512).
+pub const BUTTON_LABEL: &str = "larp-amd on GitHub";
+pub const BUTTON_URL: &str = "https://github.com/iceboerg00/larp-amd";
 /// The text of the story-mode line.
 pub const STORY_MODE: &str = "Story Mode";
 
@@ -223,6 +230,13 @@ pub fn activity(config: &Config, info: &Info, start: i64) -> Option<String> {
             escape(&hover)
         ));
     }
+    if config.buttons {
+        parts.push(format!(
+            "\"buttons\":[{{\"label\":\"{}\",\"url\":\"{}\"}}]",
+            escape(BUTTON_LABEL),
+            escape(BUTTON_URL)
+        ));
+    }
     parts.push("\"instance\":false".to_owned());
     Some(format!("{{{}}}", parts.join(",")))
 }
@@ -285,6 +299,16 @@ mod tests {
     }
 
     #[test]
+    fn the_github_button_shows_unless_turned_off() {
+        let mut c = Config::default();
+        let a = activity(&c, &Info::default(), 0).unwrap();
+        assert!(a.contains(r#""buttons":[{"label":"larp-amd on GitHub","url":"https://github.com/iceboerg00/larp-amd"}]"#), "{a}");
+        assert!(BUTTON_LABEL.chars().count() <= 32);
+        c.buttons = false;
+        assert!(!activity(&c, &Info::default(), 0).unwrap().contains("buttons"));
+    }
+
+    #[test]
     fn the_status_goes_after_the_second_line_when_on() {
         let mut c = Config { details: Line::Off, state: Line::StoryMode, timer: false, ..Config::default() };
         let mut i = Info { status: Some("Loading".into()), ..Info::default() };
@@ -326,13 +350,14 @@ mod tests {
         assert_eq!(
             a,
             "{\"details\":\"Vice Beach\",\"state\":\"Story Mode\",\"timestamps\":{\"start\":1700000000},\
-             \"assets\":{\"large_image\":\"logo\",\"large_text\":\"Story Mode \u{2022} Lucia\"},\"instance\":false}"
+             \"assets\":{\"large_image\":\"logo\",\"large_text\":\"Story Mode \u{2022} Lucia\"},\
+             \"buttons\":[{\"label\":\"larp-amd on GitHub\",\"url\":\"https://github.com/iceboerg00/larp-amd\"}],\"instance\":false}"
         );
     }
 
     #[test]
     fn an_unreported_district_leaves_its_line_out_and_off_is_none() {
-        let c = Config { timer: false, image: String::new(), ..Config::default() };
+        let c = Config { timer: false, image: String::new(), buttons: false, ..Config::default() };
         let a = activity(&c, &Info::default(), 0).unwrap();
         assert_eq!(a, "{\"state\":\"Story Mode\",\"instance\":false}");
         let off = Config { enabled: false, ..Config::default() };
@@ -347,6 +372,7 @@ mod tests {
             state: Line::Off,
             timer: false,
             image: String::new(),
+            buttons: false,
             ..Config::default()
         };
         let a = activity(&c, &Info::default(), 0).unwrap();
