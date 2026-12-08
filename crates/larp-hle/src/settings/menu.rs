@@ -24,8 +24,20 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Not the menu's: F12 or View + Y takes a screenshot, menu open or not.
+pub const SCREENSHOT: u32 = 0x400;
+/// The selected option's value one back / one on, at once (LT / RT, - / +).
+pub const VALUE_PREV: u32 = 0x800;
+pub const VALUE_NEXT: u32 = 0x1000;
+/// The selected option back to its default (Y, Delete).
+pub const RESET: u32 = 0x2000;
+/// Set with what is held when a pad pressed something: the hints then name
+/// its buttons.
+pub const FROM_PAD: u32 = 0x8000_0000;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+/// What repeats while held.
+const REPEATS: u32 = DIRECTIONS | VALUE_PREV | VALUE_NEXT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
@@ -46,8 +58,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGES.len()],
+    top: [usize; PAGES.len()],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,9 +71,11 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// The last press came from a pad.
+    pad: bool,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Discord];
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -92,8 +106,19 @@ pub fn input(held: u32, anything: bool) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let from_pad = held & FROM_PAD != 0;
+    let held = held & !FROM_PAD;
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & SCREENSHOT != 0 {
+        larp_gpu::screenshot::take();
+    }
+    if pressed != 0 && from_pad != s.menu.pad {
+        s.menu.pad = from_pad;
+        if s.menu.open {
+            show(s);
+        }
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -123,8 +148,8 @@ pub fn input(held: u32, anything: bool) -> bool {
     let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
-        _ if pressed & DIRECTIONS != 0 => {
-            let d = pressed & DIRECTIONS;
+        _ if pressed & REPEATS != 0 => {
+            let d = pressed & REPEATS;
             s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
         }
         Some((d, _)) if held & d == 0 => s.menu.repeat = None,
@@ -160,15 +185,30 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = s.opts[o].def.choices.len() + 1;
-        if act & (UP | LEFT) != 0 {
+        if act & (UP | LEFT | VALUE_PREV) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
-        } else if act & (DOWN | RIGHT) != 0 {
+        } else if act & (DOWN | RIGHT | VALUE_NEXT) != 0 {
             s.menu.edit = Some((e + 1) % n);
+        } else if act & RESET != 0 {
+            s.menu.edit = Some(0);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));
         } else if act & BACK != 0 {
             s.menu.edit = None;
+        }
+        return;
+    }
+    if act & (VALUE_PREV | VALUE_NEXT | RESET) != 0 {
+        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(var) => {
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+            }
+            None => {
+                let n = s.opts[o].def.choices.len() + 1;
+                let to = stepped(index(s.opts[o].wanted), n, act);
+                change(s, o, pick(to));
+            }
         }
         return;
     }
@@ -199,6 +239,18 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+/// Where index `e` of `n` picks goes for a quick change `act`: the default
+/// (index 0) for [`RESET`], else one back or one on, round.
+fn stepped(e: usize, n: usize, act: u32) -> usize {
+    if act & RESET != 0 {
+        0
+    } else if act & VALUE_PREV != 0 {
+        (e + n - 1) % n
+    } else {
+        (e + 1) % n
     }
 }
 
@@ -345,6 +397,7 @@ fn show(s: &State) {
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::text("menu.page.untested"),
+        larp_core::i18n::text("menu.page.discord"),
     ];
     let tabs_width: u16 = page_names
         .iter()
@@ -366,6 +419,7 @@ fn show(s: &State) {
     let about_page = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
+        Page::Discord => larp_core::i18n::text("menu.page_about.discord"),
     };
     rows.push(row(
         Band::Plain,
@@ -463,14 +517,37 @@ fn show(s: &State) {
         );
     }
     rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
-        larp_core::i18n::text("menu.hints.edit")
-    } else {
-        larp_core::i18n::text("menu.hints.browse")
+    let hints = match (s.menu.pad, s.menu.edit.is_some()) {
+        (true, true) => larp_core::i18n::text("menu.hints.pad_edit"),
+        (true, false) => larp_core::i18n::text("menu.hints.pad_browse"),
+        (false, true) => larp_core::i18n::text("menu.hints.edit"),
+        (false, false) => larp_core::i18n::text("menu.hints.browse"),
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_changes_go_round_and_reset() {
+        // Three choices and the default: indexes 0..4.
+        assert_eq!(stepped(0, 4, VALUE_NEXT), 1);
+        assert_eq!(stepped(3, 4, VALUE_NEXT), 0);
+        assert_eq!(stepped(0, 4, VALUE_PREV), 3);
+        assert_eq!(stepped(2, 4, RESET), 0);
+        assert_eq!(stepped(2, 4, RESET | VALUE_NEXT), 0);
+    }
+
+    #[test]
+    fn pad_hints_fit_the_menu() {
+        for key in ["menu.hints.pad_browse", "menu.hints.pad_edit"] {
+            assert!(larp_core::i18n::display_width(larp_core::i18n::text(key)) <= (COLUMNS - 2) as usize, "{key}");
+        }
+    }
 }

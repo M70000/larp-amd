@@ -32,6 +32,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Discord => "discord",
     }
 }
 
@@ -98,6 +99,20 @@ impl File {
                 self.lines.push(line);
             }
         }
+    }
+
+    /// Whether the file has a page's section header.
+    pub(super) fn has_section(&self, page: Page) -> bool {
+        let header = format!("[{}]", section(page));
+        self.lines.iter().any(|l| l.trim().eq_ignore_ascii_case(&header))
+    }
+
+    /// The value of the key's last line, if the file has it.
+    pub(super) fn value(&self, key: &str) -> Option<&str> {
+        self.lines
+            .iter()
+            .rev()
+            .find_map(|l| entry(l).filter(|(k, _)| *k == key).map(|(_, v)| v))
     }
 
     pub(super) fn text(&self) -> String {
@@ -184,19 +199,52 @@ pub(super) fn default_text() -> String {
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
+            Page::Discord => {}
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
-            out.push('\n');
-            out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
-            if let Some(var) = s.env {
-                tail.push_str(&format!(" {var} wins over it."));
-            }
-            out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
-        }
+        options(&mut out, page);
     }
+    out.push('\n');
+    out.push_str(&discord_section());
+    out
+}
+
+/// The options of a page, each with its comment, at default.
+fn options(out: &mut String, page: Page) {
+    for s in SETTINGS.iter().filter(|s| s.page == page) {
+        out.push('\n');
+        out.push_str(&format!("; {}. {}\n", s.label, s.about));
+        let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+        if let Some(var) = s.env {
+            tail.push_str(&format!(" {var} wins over it."));
+        }
+        out.push_str(&format!("; {tail}\n"));
+        out.push_str(&format!("{} = default\n", s.key));
+    }
+}
+
+/// The Discord section as a new file has it: the options and the free
+/// texts (`larp_game::settings::DISCORD_TEXT_KEYS`).
+pub(super) fn discord_section() -> String {
+    let mut out = String::from(
+        "; Discord Rich Presence, shown through the Discord app running on this PC (the menu's Discord page).\n\
+         ; District, mission, chapter and character are what the game reports, by the names discord-names.ini\n\
+         ; (beside this file) gives; a line with nothing known shows nothing.\n",
+    );
+    out.push_str(&format!("[{}]\n", section(Page::Discord)));
+    options(&mut out, Page::Discord);
+    out.push_str(
+        "\n; Custom first line: the text the first line shows when it is custom. No ; or # in it. Read again while\n\
+         ; the game runs.\n\
+         discord_details_text = \n\
+         \n\
+         ; Custom second line: the text the second line shows when it is custom.\n\
+         discord_state_text = \n\
+         \n\
+         ; Large picture: an image's key in the Discord application's art assets, or an https URL of a picture.\n\
+         ; default is the key logo.\n\
+         discord_image = default\n",
+    );
     out
 }
 
@@ -215,5 +263,35 @@ mod tests {
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);
+    }
+
+    #[test]
+    fn the_discord_section_holds_its_options_and_texts() {
+        let file = File::parse(&default_text());
+        assert!(file.has_section(Page::Discord));
+        assert_eq!(file.strays().count(), 0);
+        for key in ["discord_rpc", "discord_details", "discord_state", "discord_timer", "discord_image"] {
+            assert_eq!(file.value(key), Some("default"), "{key}");
+        }
+        assert_eq!(file.value("discord_details_text"), Some(""));
+        assert_eq!(file.value("discord_state_text"), Some(""));
+        // Every key of the file is an option's or one of the texts.
+        for e in file.entries() {
+            assert!(
+                SETTINGS.iter().any(|s| s.key == e.key) || larp_game::settings::DISCORD_TEXT_KEYS.contains(&e.key),
+                "{}",
+                e.key
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_set_from_the_menu_lands_in_the_discord_section() {
+        let mut file = File::parse("[picture]\nreflex = on\n\n[discord]\ndiscord_rpc = on\n");
+        file.set("discord_state_text", "Cruising", Page::Discord);
+        file.set("discord_details", "chapter", Page::Discord);
+        assert_eq!(file.text(), "[picture]\nreflex = on\n\n[discord]\ndiscord_rpc = on\ndiscord_state_text = Cruising\ndiscord_details = chapter\n");
+        assert_eq!(file.value("discord_state_text"), Some("Cruising"));
+        assert!(!File::parse("[picture]\n").has_section(Page::Discord));
     }
 }

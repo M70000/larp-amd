@@ -66,6 +66,19 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Discord Rich Presence (`larp_hle::discord`): 0 off, 1 on.
+    DiscordRpc,
+    /// What a line of the presence shows (`larp_hle::discord`): the
+    /// first line (details) or the second (state). Values: [`LINE`]'s.
+    DiscordLine { second: bool },
+    /// The presence's "elapsed" timer from the layer's start: 0 off, 1 on.
+    DiscordTimer,
+    /// The layer's status of the game (compiling shaders, loading, in menus,
+    /// away) after the second line: 0 off, 1 on.
+    DiscordStatus,
+    /// The texts the title's interface makes, written down to find where the
+    /// title names its districts and missions (`larp_hle::discord`): 0 off, 1 on.
+    DiscordLearn,
 }
 
 impl Target {
@@ -88,6 +101,12 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::DiscordRpc => Some("on"),
+            Target::DiscordLine { second: false } => Some("district"),
+            Target::DiscordLine { second: true } => Some("story mode"),
+            Target::DiscordTimer => Some("on"),
+            Target::DiscordStatus => Some("on"),
+            Target::DiscordLearn => Some("off"),
         }
     }
 
@@ -108,10 +127,32 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
-            | Target::Language => false,
+            | Target::Language
+            | Target::DiscordRpc
+            | Target::DiscordLine { .. }
+            | Target::DiscordTimer
+            | Target::DiscordStatus
+            | Target::DiscordLearn => false,
         }
     }
 }
+
+/// What a line of the Discord presence shows, by its value: the number is
+/// [`DiscordLine`]'s (`larp_hle::discord`).
+pub const LINE: &[Choice] = &[
+    c("off", 0.0),
+    c("story mode", 1.0),
+    c("district", 2.0),
+    c("mission", 3.0),
+    c("chapter", 4.0),
+    c("character", 5.0),
+    c("custom", 6.0),
+];
+
+/// The settings file's keys of the Discord presence's own texts, which are
+/// free text and so no [`Setting`]: the custom text of the first and of
+/// the second line, and the large picture's asset key (or an https URL).
+pub const DISCORD_TEXT_KEYS: [&str; 3] = ["discord_details_text", "discord_state_text", "discord_image"];
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -158,6 +199,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// Discord Rich Presence.
+    Discord,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -605,4 +648,64 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "discord_rpc",
+        page: Page::Discord,
+        label: "Discord Rich Presence",
+        about: "Shows what you play in your Discord profile, through the Discord app running on this PC. Without it the layer tries again every 15 seconds.",
+        target: Target::DiscordRpc,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DISCORD"),
+    },
+    Setting {
+        key: "discord_details",
+        page: Page::Discord,
+        label: "First line",
+        about: "What the presence's first line shows. District, mission, chapter and character come from the game while it reports them; custom is discord_details_text in the settings file.",
+        target: Target::DiscordLine { second: false },
+        choices: LINE,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "discord_state",
+        page: Page::Discord,
+        label: "Second line",
+        about: "What the presence's second line shows. Custom is discord_state_text in the settings file.",
+        target: Target::DiscordLine { second: true },
+        choices: LINE,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "discord_timer",
+        page: Page::Discord,
+        label: "Time played",
+        about: "The presence's timer, from the moment the game was started.",
+        target: Target::DiscordTimer,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "discord_status",
+        page: Page::Discord,
+        label: "Status",
+        about: "After the second line: compiling shaders (with the progress), loading, in menus, or away while the game's window is in the background. Nothing while you play.",
+        target: Target::DiscordStatus,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "discord_learn",
+        page: Page::Discord,
+        label: "Learn names (test)",
+        about: "Writes each text the game's interface makes to discord-ui.log beside the settings file, once, to find where the game names its districts and missions. Costs a little; leave it off to play.",
+        target: Target::DiscordLearn,
+        choices: SWITCH,
+        when: When::Start("the hooks that read the interface's texts are placed at start"),
+        env: Some("LARP_DISCORD_LEARN"),
+    },
 ];

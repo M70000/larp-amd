@@ -291,12 +291,20 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+fn menu_input(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    const F12: u8 = 0x7B;
+    // Virtual keys: F10, F7, F12, the arrows, Enter, Escape, Tab, Page Up,
+    // Page Down, - and = (and the keypad's), Delete.
+    const KEYS: [(u8, u32); 17] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
+        (F12, menu::SCREENSHOT),
+        (0xBD, menu::VALUE_PREV),
+        (0xBB, menu::VALUE_NEXT),
+        (0x6D, menu::VALUE_PREV),
+        (0x6B, menu::VALUE_NEXT),
+        (0x2E, menu::RESET),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -321,15 +329,41 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
-    for pad in pads.iter().flatten() {
+    // Once, at the first pad: how to open the menu from it.
+    static PAD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if pads.iter().any(Option::is_some) && !PAD_SEEN.swap(true, Ordering::Relaxed) {
+        larp_gpu::screenshot::note_for(
+            larp_core::i18n::text("menu.pad_hint").to_owned(),
+            std::time::Duration::from_secs(6),
+        );
+    }
+    for pad in pads.iter_mut().flatten() {
         // Controller toggle for the F10 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        // View + Y: a screenshot (F12); the title is not given the chord.
+        const CHORD_SCREENSHOT: u32 = VIEW | Y;
         if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
             || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
         {
             held |= menu::TOGGLE;
+        }
+        if pad.buttons & CHORD_SCREENSHOT == CHORD_SCREENSHOT {
+            held |= menu::SCREENSHOT;
+            pad.buttons &= !CHORD_SCREENSHOT;
+        } else if pad.buttons & Y != 0 {
+            held |= menu::RESET;
+        }
+        // The triggers change the selected value at once.
+        if pad.left_trigger > 0.5 {
+            held |= menu::VALUE_PREV;
+        }
+        if pad.right_trigger > 0.5 {
+            held |= menu::VALUE_NEXT;
+        }
+        if pad.pressed() {
+            held |= menu::FROM_PAD;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
@@ -340,6 +374,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+    keys.retain(|k| k.virtual_key != F12);
     if menu::input(held, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
