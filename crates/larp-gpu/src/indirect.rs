@@ -418,6 +418,7 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    list.flush_barriers();
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
@@ -596,6 +597,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
+    list.flush_barriers();
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);

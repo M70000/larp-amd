@@ -1008,8 +1008,98 @@ impl Wait {
     }
 }
 
+/// Pending enhanced barriers queued on a [`HostList`] to be coalesced into a
+/// single `ID3D12GraphicsCommandList7::Barrier` call before the next GPU
+/// command that depends on them.
+#[derive(Default)]
+pub(crate) struct Pending {
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
+}
+
+// SAFETY: `Texture.resource` holds raw `ID3D12Resource*` pointers whose backing
+// `Arc<HostTexture>`s are retained in `HostList::entries` until `HostList::clear()`.
+unsafe impl Send for Pending {}
+
+impl Pending {
+    pub(crate) fn clear(&mut self) {
+        self.globals.clear();
+        self.textures.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.globals.is_empty() && self.textures.is_empty()
+    }
+
+    /// Returns true if any incoming texture barrier targets a host resource
+    /// already present in `self.textures` (requiring a flush before appending so
+    /// D3D12 never sees duplicate or out-of-order transitions on one resource in
+    /// the same `Barrier()` call).
+    fn overlaps_textures(&self, incoming: &[Texture]) -> bool {
+        !self.textures.is_empty()
+            && !incoming.is_empty()
+            && incoming
+                .iter()
+                .any(|t| self.textures.iter().any(|p| p.resource == t.resource))
+    }
+
+    fn push_batch(&mut self, globals: &[Global], textures: &[Texture]) {
+        for &g in globals {
+            if !self.globals.contains(&g) {
+                self.globals.push(g);
+            }
+        }
+        self.textures.extend_from_slice(textures);
+    }
+}
+
+/// Queues `globals` and `textures` onto `list`'s pending barrier batch,
+/// flushing first if an incoming texture barrier targets a resource already
+/// pending.
+pub(crate) fn enqueue(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    if globals.is_empty() && textures.is_empty() {
+        return;
+    }
+    let mut pending = list.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.overlaps_textures(textures) {
+        {
+            let _prof_d3d = crate::prof::scope(crate::prof::Bucket::BarriersD3d12);
+            record(&list.list7, &pending.globals, &pending.textures);
+        }
+        pending.clear();
+    }
+    pending.push_batch(globals, textures);
+    list.has_pending_barriers.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Flushes any pending coalesced barriers on `list` into a single
+/// `ID3D12GraphicsCommandList7::Barrier` call. Fast-path is a single relaxed
+/// atomic load when no barriers are pending.
+#[inline]
+pub(crate) fn flush(list: &HostList) {
+    if !list.has_pending_barriers.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    flush_slow(list);
+}
+
+#[cold]
+#[inline(never)]
+fn flush_slow(list: &HostList) {
+    let mut pending = list.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.is_empty() {
+        {
+            let _prof_d3d = crate::prof::scope(crate::prof::Bucket::BarriersD3d12);
+            record(&list.list7, &pending.globals, &pending.textures);
+        }
+        pending.clear();
+    }
+    list.has_pending_barriers.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
-/// barrier ([`Wait::global`]).
+/// barrier ([`Wait::global`]), coalesced with any pending barriers and flushed
+/// immediately.
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     {
@@ -1024,7 +1114,8 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    enqueue(list, &[wait.global()], &[]);
+    flush(list);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1101,22 +1192,35 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.stated_batch(&read.copies, buf);
             });
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        drop(prof_read);
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            {
-                let _prof_d3d = crate::prof::scope(crate::prof::Bucket::BarriersD3d12);
-                record(&list.list7, &read.kept, &read.textures);
+        let has_twins = !read.twins.is_empty();
+        if has_twins {
+            drop(prof_read);
+            flush(list);
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                list.twin_out(&read.copies[*at], twin, *sub);
             }
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+            if !(read.kept.is_empty() && read.textures.is_empty()) {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                {
+                    let _prof_d3d = crate::prof::scope(crate::prof::Bucket::BarriersD3d12);
+                    record(&list.list7, &read.kept, &read.textures);
+                }
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+            }
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
+        } else {
+            drop(prof_read);
+            if !(read.kept.is_empty() && read.textures.is_empty()) {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                enqueue(list, &read.kept, &read.textures);
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+            }
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -1171,7 +1275,7 @@ pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    enqueue(list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1739,5 +1843,37 @@ mod tests {
 
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn pending_coalesces_dedups_and_detects_overlap() {
+        let mut p = Pending::default();
+        assert!(p.is_empty());
+
+        let t = |ptr: usize| Texture {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [LAYOUT_COMMON, LAYOUT_GENERIC_READ],
+            resource: ptr as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+
+        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        p.push_batch(&[g1, g1], &[t(0x1000)]);
+        assert_eq!(p.globals.len(), 1);
+        assert_eq!(p.textures.len(), 1);
+
+        // Disjoint texture does not overlap and coalesces cleanly.
+        assert!(!p.overlaps_textures(&[t(0x2000)]));
+        p.push_batch(&[g1, FULL], &[t(0x2000)]);
+        assert_eq!(p.globals.len(), 2);
+        assert_eq!(p.textures.len(), 2);
+
+        // Same resource pointer MUST trigger overlap flush before appending.
+        assert!(p.overlaps_textures(&[t(0x1000)]));
+        assert!(p.overlaps_textures(&[t(0x3000), t(0x2000)]));
+        p.clear();
+        assert!(p.is_empty());
     }
 }
