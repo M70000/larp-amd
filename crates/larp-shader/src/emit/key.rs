@@ -26,11 +26,13 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 2;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
 pub const REVISIONS: &[(&str, u32)] = &[
+    // Native float-to-half conversion on devices that passed the probe.
+    ("native_half", 2),
     // Programs lowered with the forms for 32-lane waves (`host_uses_wave32`).
     ("wave32", 1),
     // A host of 64-lane waves retrying with the 32-lane forms what does not
@@ -56,6 +58,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
 fn takes(name: &str) -> bool {
     use super::lower;
     match name {
+        "native_half" => super::half_convert::native(),
         "wave32" => lower::host_uses_wave32(),
         "wave64_retry" => lower::host_runs_wave64() && !lower::host_uses_wave32(),
         "heap_first_lane" => lower::heap_first_lane(),

@@ -75,6 +75,8 @@ pub const ALL: u32 = MODULE | FIRST;
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Usage {
+    /// An actual 16-bit float, after dead instructions have been removed.
+    pub native_half: bool,
     /// A wave or quad operation.
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
@@ -1068,6 +1070,7 @@ impl Module {
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
+                u.native_half |= self.types[inst.ty.0 as usize] == TypeDef::Half;
                 u.int64 |= wide(inst.ty);
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {

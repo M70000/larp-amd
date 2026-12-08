@@ -5137,75 +5137,68 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if super::half_convert::native() {
+            return self.s.narrow_native(self.cur, f, rtz);
+        }
         let c = self.cur;
         let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
+        let sign_shift = self.s.m.i32(16);
+        let sign_mask = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(c, Bin::LShr, x, sign_shift);
+        let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
+        let abs_mask = self.s.m.i32(0x7fff_ffff);
+        let abs = self.s.m.bin(c, Bin::And, x, abs_mask);
+        let infinity = self.s.m.i32(0x7f80_0000);
+        let shift = self.s.m.i32(13);
+        // Cap the exponent before rebiasing: finite overflow gives the largest
+        // finite half toward zero, or infinity to nearest even.
+        let limit = self.s.m.i32(if rtz { 0x477f_e000 } else { 0x4780_0000 });
+        let over = self.s.m.cmp(c, pred::IUGT, abs, limit);
+        let bounded = self.s.m.select(c, over, limit, abs);
+        let bias = self.s.m.i32(if rtz { 0xc800_0000 } else { 0xc800_0fff });
+        let mut rounded = self.s.m.bin(c, Bin::Add, bounded, bias);
+        if !rtz {
+            let one = self.s.m.i32(1);
+            let low = self.s.m.bin(c, Bin::LShr, bounded, shift);
+            let low = self.s.m.bin(c, Bin::And, low, one);
+            rounded = self.s.m.bin(c, Bin::Add, rounded, low);
+        }
+        let mut normal = self.s.m.bin(c, Bin::LShr, rounded, shift);
+        if rtz {
+            let inf = self.s.m.i32(0x7c00);
+            let is_inf = self.s.m.cmp(c, pred::EQ, abs, infinity);
+            normal = self.s.m.select(c, is_inf, inf, normal);
+        }
+        let min_normal = self.s.m.i32(0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, abs, min_normal);
         let den = if rtz {
-            q
+            // Only the small case needs this conversion. Bound its input so the
+            // float-to-integer cast is defined for all source bits, including NaNs.
+            let bounded = self.s.m.select(c, small, abs, min_normal);
+            let f = self.as_float(bounded);
+            let scale = self.s.m.f32(16777216.0f32.to_bits());
+            let units = self.s.m.bin(c, Bin::Mul, f, scale);
+            self.s.m.cast(c, Cast::FpToUi, units, self.s.t.i32)
         } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
+            // Binary32 values immediately above 0.5 are spaced 2^-24 apart.
+            // Adding the magnitude rounds to the nearest even half-subnormal
+            // significand, including the carry into the smallest normal half.
+            let f = self.as_float(abs);
+            let half = self.s.m.f32(0.5f32.to_bits());
+            let rounded = self.s.m.bin(c, Bin::Add, f, half);
+            let bits = self.as_int(rounded);
+            let mask = self.s.m.i32(0x7ff);
+            self.s.m.bin(c, Bin::And, bits, mask)
         };
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let finite = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, abs, shift);
+        let mask = self.s.m.i32(0x3ff);
+        let payload = self.s.m.bin(c, Bin::And, payload, mask);
+        let quiet = self.s.m.i32(0x7e00);
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        let result = self.s.m.select(c, is_nan, nan, finite);
+        self.s.m.bin(c, Bin::Or, sign, result)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
