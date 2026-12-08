@@ -94,7 +94,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -108,6 +108,7 @@ enum Key {
 /// it, and each block's children in the dominator tree.
 struct Tree {
     order: Vec<usize>,
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
@@ -240,6 +241,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & FIXED != 0 {
+                    changed |= self.hoist_loops(passes);
+                }
                 if !changed {
                     break;
                 }
@@ -348,6 +352,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }
@@ -719,7 +724,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
@@ -940,6 +945,210 @@ impl Module {
         true
     }
 
+    /// Safe loop-invariant code motion (`FIXED`): hoists loop-invariant pure
+    /// arithmetic, handle creation, constant-buffer loads, and immutable host
+    /// table (`t252`/`t253`/`t255`) reads out of natural loops into a unique
+    /// preheader block, letting downstream `merge()` deduplicate them across
+    /// the whole function.
+    fn hoist_loops(&mut self, passes: u32) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let dominates = |idom: &[usize], a: usize, mut b: usize| -> bool {
+            if a == b {
+                return true;
+            }
+            while b != 0 {
+                let next = idom[b];
+                if next == usize::MAX || next == b {
+                    return false;
+                }
+                b = next;
+                if b == a {
+                    return true;
+                }
+            }
+            a == 0
+        };
+        // Collect natural loops grouped by header.
+        let mut by_header: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for &latch in &tree.order {
+            for &succ in successors(self.blocks[latch].term).iter() {
+                if dominates(&tree.idom, succ, latch) {
+                    by_header.entry(succ).or_default().push(latch);
+                }
+            }
+        }
+        if by_header.is_empty() {
+            return false;
+        }
+        let mut loops: Vec<(usize, Vec<usize>, Vec<bool>)> = Vec::with_capacity(by_header.len());
+        for (header, latches) in by_header {
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let body: Vec<usize> = tree.order.iter().copied().filter(|&b| in_loop[b]).collect();
+            loops.push((header, body, in_loop));
+        }
+        // Process innermost loops first so hoisted invariants can cascade out
+        // through enclosing loops.
+        loops.sort_by_key(|(_, body, _)| body.len());
+
+        let effects = self.effects();
+        let every = passes & FIXED != 0 && !self.stores_to_buffers();
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let mut idom = tree.idom;
+        let mut any_changed = false;
+
+        for (header, body, in_loop) in loops {
+            // Require a single entry predecessor outside the loop.
+            let mut outside = tree.preds[header].iter().copied().filter(|&p| !in_loop[p]);
+            let Some(pred) = outside.next() else { continue };
+            if outside.next().is_some() {
+                continue;
+            }
+            // Check whether `pred` can directly host hoisted ops or needs a
+            // dedicated preheader edge block.
+            let direct_pre = matches!(self.blocks[pred].term, Some(Term::Br(t)) if t == header);
+            let can_split = matches!(self.blocks[pred].term, Some(Term::CondBr(_, t, f)) if t != f && (t == header || f == header));
+            if !direct_pre && !can_split {
+                continue;
+            }
+
+            let mut hoisted: Vec<u32> = Vec::new();
+            let mut hoisted_set: Vec<bool> = Vec::new();
+            loop {
+                let mut round_changed = false;
+                for &b in &body {
+                    let mut kept = Vec::with_capacity(self.blocks[b].body.len());
+                    let orig = std::mem::take(&mut self.blocks[b].body);
+                    for i in orig {
+                        let inst = &self.insts[i as usize];
+                        // Check safety to hoist.
+                        let safe = match self.class(&effects, i) {
+                            Effect::Pure => match &inst.op {
+                                Op::Load(_) => b == header,
+                                Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..)
+                                    if self.int_bits(inst.ty).is_some() =>
+                                {
+                                    b == header
+                                }
+                                Op::Call(f, args) => {
+                                    let fname = self.funcs[*f as usize].name.as_str();
+                                    let short = fname.strip_prefix("dx.op.").unwrap_or(fname);
+                                    let is_deriv = short.starts_with("unary.")
+                                        && args.first().and_then(|&a| self.int_k(a)).is_some_and(|(_, op)| (83..=86).contains(&op));
+                                    let is_dims = short.starts_with("getDimensions");
+                                    !is_deriv && (!is_dims || b == header)
+                                }
+                                _ => true,
+                            },
+                            Effect::Reads => {
+                                // Host tables (t252/t253/t255) are bounds-safe SRVs
+                                // anywhere in the loop; other read-only buffer loads
+                                // are only hoisted from the loop header itself.
+                                self.fixed_read(i, false) || (every && b == header && self.fixed_read(i, true))
+                            }
+                            _ => false,
+                        };
+                        if !safe {
+                            kept.push(i);
+                            continue;
+                        }
+                        let mut invariant = true;
+                        for_each_operand(&inst.op, |v| {
+                            if let V::Inst(d) = v {
+                                let db = def_block[d as usize];
+                                if db == usize::MAX
+                                    || (db < in_loop.len() && in_loop[db])
+                                    || !dominates(&idom, db, pred)
+                                {
+                                    invariant = false;
+                                }
+                            }
+                        });
+                        if invariant {
+                            if hoisted_set.is_empty() {
+                                hoisted_set.resize(self.insts.len(), false);
+                            }
+                            hoisted.push(i);
+                            hoisted_set[i as usize] = true;
+                            // Tentatively place at `pred` (dominates `header`
+                            // and any split preheader) so dependent ops cascade.
+                            def_block[i as usize] = pred;
+                            round_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round_changed {
+                    break;
+                }
+            }
+            if hoisted.is_empty() {
+                continue;
+            }
+            let target = if direct_pre {
+                pred
+            } else {
+                let pre = self.blocks.len();
+                self.blocks.push(super::Block {
+                    phis: Vec::new(),
+                    body: Vec::new(),
+                    term: Some(Term::Br(header)),
+                });
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[pred].term {
+                    self.blocks[pred].term = Some(Term::CondBr(
+                        c,
+                        if t == header { pre } else { t },
+                        if f == header { pre } else { f },
+                    ));
+                }
+                for &p in &self.blocks[header].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == pred {
+                                *from = pre;
+                            }
+                        }
+                    }
+                }
+                idom.push(pred);
+                idom[header] = pre;
+                for &i in &hoisted {
+                    def_block[i as usize] = pre;
+                }
+                pre
+            };
+            self.blocks[target].body.extend(hoisted);
+            any_changed = true;
+        }
+        any_changed
+    }
+
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
@@ -1043,6 +1252,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1070,9 +1280,13 @@ impl Module {
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
-                u.native_half |= self.types[inst.ty.0 as usize] == TypeDef::Half;
+                u.native_half |= narrow(inst.ty);
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                for_each_operand(&inst.op, |v| {
+                    let ty = self.type_of(v);
+                    u.native_half |= narrow(ty);
+                    u.int64 |= wide(ty);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

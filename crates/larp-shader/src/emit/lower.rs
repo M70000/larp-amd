@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, FMF_ARCP, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -2153,6 +2153,18 @@ pub(super) fn host_is_amd() -> bool {
         return amd;
     }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` emit
+/// plain IEEE `fmul`/`fmad` instead of the 5-instruction `0 * x == 0` select
+/// guard: on by default on AMD GPUs (`host_is_amd`), off on non-AMD, override
+/// via `LARP_FAST_LEGACY_MUL=0|1`.
+pub(super) fn fast_legacy_mul() -> bool {
+    match std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd(),
+    }
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
@@ -5118,8 +5130,13 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if host_is_amd() {
+            // On AMD RDNA hardware, DXIL FMax/FMin compiles directly to
+            // v_max_f32/v_min_f32 with the exact same hardware semantics.
+            return r;
+        }
+        let c = self.cur;
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5166,6 +5183,9 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if super::half_convert::native() {
             return self.s.narrow_native(self.cur, f, rtz);
+        }
+        if super::half_convert::native_ops() && (rtz || fast_legacy_mul()) {
+            return self.s.narrow_native(self.cur, f, true);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -5278,11 +5298,16 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if host_is_amd() {
+            // On AMD RDNA hardware, amdxc64 folds this 4-op pattern directly
+            // into a single hardware v_med3_f32 instruction.
+            return median;
+        }
+        let c = self.cur;
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -5359,6 +5384,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        let finite_nonzero = |v: V| {
+            self.s
+                .m
+                .float_value(v)
+                .is_some_and(|x| x.is_finite() && x != 0.0)
+        };
+        if fast_legacy_mul() || finite_nonzero(a) || finite_nonzero(b) {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -9686,15 +9720,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
-        let r = self.constants_dwords(h, at, a, 1);
-        let x = self.s.m.extract(self.cur, r, 0);
-        self.as_int(x)
-    }
-
     /// `n` (`1..=4`) consecutive dwords starting at computed byte `a` (taken
     /// down to a dword's start, as a constant buffer's rows are read) of the
     /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]).
@@ -10795,6 +10820,7 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
+                    _ if fast_legacy_mul() => self.fmad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -10804,12 +10830,16 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" && fast_legacy_mul() {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = if name == "v_mad_legacy_f32" {
+                        self.legacy_mul(inst, a, bb)
+                    } else {
+                        self.s.m.bin(c, Bin::Mul, a, bb)
+                    };
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -10828,10 +10858,15 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // On AMD RDNA, `arcp` on `1.0 / a` lets amdxc64 emit a single
+                // hardware `v_rcp_f32` instead of a full IEEE Newton-Raphson divide.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if host_is_amd() {
+                    self.s.m.bin_flags(c, Bin::SDiv, one, a, FMF_ARCP)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11573,6 +11608,58 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Reinterprets the low 16 bits of an `i32` as a native DXIL `half`.
+    fn as_half(&mut self, bits: V) -> V {
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let half = self.s.m.half();
+        let w = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+        self.s.m.cast(c, Cast::Bitcast, w, half)
+    }
+
+    /// Reinterprets a native DXIL `half` into the low 16 bits of an `i32` (high 16 zero).
+    fn from_half(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let w = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, w, self.s.t.i32)
+    }
+
+    /// An f16 source as a native DXIL `half`, with its abs/neg modifiers applied on bits.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let c = self.cur;
+        let mut h = self.half_src(inst, k)?;
+        if v.abs >> k & 1 != 0 {
+            let mask = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, mask);
+        }
+        if v.neg >> k & 1 != 0 {
+            let sign = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, sign);
+        }
+        Ok(self.as_half(h))
+    }
+
+    fn unary_f16(&mut self, op: u32, a: V) -> V {
+        let half = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, half, op, &[a])
+    }
+
+    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
+        let half = self.s.m.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, half, op, &[a, b])
+    }
+
+    fn fmad_f16(&mut self, a: V, b: V, acc: V) -> V {
+        let half = self.s.m.half();
+        self.s
+            .op(self.cur, "tertiary.f16", Attr::ReadNone, half, 46, &[a, b, acc])
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -11719,7 +11806,28 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        let native_f16 = (super::half_convert::native() || super::half_convert::native_ops())
+            && self.mode16 != Some(3)
+            && v.omod == 0;
         if float2.contains(&name) {
+            let use_native = native_f16
+                && (host_is_amd() || !matches!(name, "v_max_f16" | "v_min_f16"));
+            if use_native {
+                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let mut r = match name {
+                    "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f16" => self.binary_f16(35, a, b),
+                    _ => self.binary_f16(36, a, b),
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                let bits = self.from_half(r);
+                return self.write_half(inst, bits, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -11732,6 +11840,50 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
+            let use_native = native_f16
+                && (host_is_amd() || !matches!(name, "v_max3_f16" | "v_min3_f16" | "v_med3_f16"));
+            if use_native {
+                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    let x = if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    self.as_half(x)
+                } else {
+                    self.half_hsrc(inst, 2)?
+                };
+                let mut r = match name {
+                    "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
+                        self.fmad_f16(a, b, acc)
+                    }
+                    "v_max3_f16" => {
+                        let t = self.binary_f16(35, a, b);
+                        self.binary_f16(35, t, acc)
+                    }
+                    "v_min3_f16" => {
+                        let t = self.binary_f16(36, a, b);
+                        self.binary_f16(36, t, acc)
+                    }
+                    _ => {
+                        let lo = self.binary_f16(36, a, b);
+                        let hi = self.binary_f16(35, a, b);
+                        let t = self.binary_f16(36, hi, acc);
+                        self.binary_f16(35, lo, t)
+                    }
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                let bits = self.from_half(r);
+                return self.write_half(inst, bits, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                 // The accumulator is the destination's half that is written.
@@ -11785,7 +11937,11 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    if host_is_amd() {
+                        self.s.m.bin_flags(c, Bin::SDiv, one, a, FMF_ARCP)
+                    } else {
+                        self.s.m.bin(c, Bin::SDiv, one, a)
+                    }
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -12011,12 +12167,23 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        let native_f16 = float
+            && (super::half_convert::native() || super::half_convert::native_ops())
+            && self.mode16 != Some(3)
+            && (host_is_amd() || !matches!(op, "min_f16" | "max_f16"));
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                let mut h = self.packed_src(inst, k, high, float)?;
+                if native_f16 {
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, sign);
+                    }
+                    xs.push(self.as_half(h));
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12030,7 +12197,19 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native_f16 {
+                let mut h = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.binary_f16(36, xs[0], xs[1]),
+                    "max_f16" => self.binary_f16(35, xs[0], xs[1]),
+                    _ => self.fmad_f16(xs[0], xs[1], xs[2]),
+                };
+                if v.clamp {
+                    h = self.unary_f16(7, h);
+                }
+                self.from_half(h)
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -14017,14 +14196,30 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            match placed {
+                Some((_, at)) => {
+                    let mut k = 0;
+                    while k < count {
+                        let n = (count - k).min(4);
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, off);
+                        let r = self.constants_dwords(h, at, a, n);
+                        for j in 0..n {
+                            let x = self.s.m.extract(c, r, j);
+                            let x = self.as_int(x);
+                            self.write(inst, Reg::V(reg + (k + j) as u8), x, guard);
+                        }
+                        k += n;
+                    }
+                }
+                None => {
+                    for k in 0..count {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        let x = self.cbuffer_dword(h, a);
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                }
             }
             return Ok(());
         }

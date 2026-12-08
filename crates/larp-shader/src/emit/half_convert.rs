@@ -6,6 +6,7 @@ use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::shader::{Shader, flags};
 
 static NATIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_OPS: AtomicBool = AtomicBool::new(false);
 
 /// Select native instructions after the device probe. Part of the shader cache key.
 pub fn set_native(on: bool) {
@@ -16,6 +17,20 @@ pub fn native() -> bool {
     NATIVE.load(Relaxed)
 }
 
+/// Hardware native 16-bit shader ops (`Native16BitShaderOpsSupported` on AMD):
+/// enables native DXIL `half` ALU in `valu16`/`packed16` and hardware
+/// `legacyF32ToF16` conversion. Overrideable via `LARP_NATIVE_HALF_OPS=0|1`.
+pub fn set_native_ops(on: bool) {
+    NATIVE_OPS.store(on, Relaxed);
+}
+
+pub fn native_ops() -> bool {
+    match std::env::var("LARP_NATIVE_HALF_OPS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => NATIVE_OPS.load(Relaxed),
+    }
+}
 impl Shader {
     pub(super) fn narrow_native(&mut self, block: usize, f: V, toward_zero: bool) -> V {
         if toward_zero {
