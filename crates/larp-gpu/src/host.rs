@@ -2209,6 +2209,10 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Pending enhanced barriers queued for coalescing (`crate::barriers::enqueue`).
+    pub(crate) pending_barriers: Mutex<crate::barriers::Pending>,
+    /// Fast-path flag indicating `pending_barriers` is non-empty.
+    pub(crate) has_pending_barriers: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -6573,6 +6577,8 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                pending_barriers: Mutex::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -10428,7 +10434,14 @@ impl HostList {
         times
     }
 
+    /// Flushes any pending coalesced enhanced barriers on this list.
+    #[inline]
+    pub(crate) fn flush_barriers(&self) {
+        crate::barriers::flush(self);
+    }
+
     pub(crate) fn close(&self) {
+        self.flush_barriers();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -10537,6 +10550,8 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
@@ -10745,6 +10760,7 @@ impl HostList {
             }
             from
         };
+        self.flush_barriers();
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -11125,6 +11141,7 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
+        self.flush_barriers();
         unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -11543,6 +11560,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.flush_barriers();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
