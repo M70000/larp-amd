@@ -10,29 +10,30 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Bucket {
-    DrawRecord = 0,
-    DescriptorMirror = 1,
-    WatchVeh = 2,
-    ShadowLookup = 3,
-    RtLookup = 4,
+    BarriersRead = 0,
+    BarriersD3d12 = 1,
+    DescriptorMirror = 2,
+    WatchVeh = 3,
+    ShadowLookup = 4,
     TexEvents = 5,
-    Barriers = 6,
+    DrawRecord = 6,
     SlotFree = 7,
 }
 
 const COUNT: usize = 8;
 
 const NAMES: [&str; COUNT] = [
-    "draw",
+    "barriers_read",
+    "barriers_d3d12",
     "desc_mirror",
     "watch_veh",
     "shadow",
-    "rt",
     "texevents",
-    "barriers",
+    "draw",
     "slotfree",
 ];
 
@@ -102,7 +103,7 @@ mod tests {
 
     #[test]
     fn guard_accumulates_bucket_stats() {
-        let idx = Bucket::Barriers as usize;
+        let idx = Bucket::BarriersRead as usize;
         NS[idx].store(0, Relaxed);
         CALLS[idx].store(0, Relaxed);
         {

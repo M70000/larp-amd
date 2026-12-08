@@ -10685,6 +10685,33 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
 
+    /// Batched variant of [`Self::stated`]: acquires `self.named` and `self.entries`
+    /// once per barrier call instead of twice per texture.
+    pub(crate) fn stated_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        entries: &[([u32; 6], u32, usize, bool)],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for &(_, _, at, written) in entries {
+                let copy = &copies[at];
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= written;
+            }
+        }
+        let mut out = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        out.reserve(entries.len());
+        for &(sub, layout, at, _) in entries {
+            out.push((copies[at].clone(), sub, layout));
+        }
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
