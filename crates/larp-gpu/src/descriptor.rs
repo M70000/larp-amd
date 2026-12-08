@@ -220,10 +220,10 @@ pub(crate) fn mirror_now(handle: u64) {
 }
 
 /// Deduplicates and mirrors a batch of shader-visible descriptor handles on
-/// drain (`Host::texture_send` / `Host::texture_drain`). Large batches
-/// (`>= 48` handles) fan out across up to 4 scoped worker threads using
-/// `HostHeap`'s 64 striped locks and `VIEWS`'s `RwLock` read path.
-pub(crate) fn mirror_now_batch(handles: &mut Vec<u64>, after: impl Fn(u64) + Sync) {
+/// drain (`Host::texture_send` / `Host::texture_drain`). Runs inline on the
+/// caller thread to avoid OS thread-spawn overhead and `texevents` mutex
+/// contention across submissions.
+pub(crate) fn mirror_now_batch(handles: &mut Vec<u64>, mut after: impl FnMut(u64)) {
     if handles.is_empty() {
         return;
     }
@@ -231,27 +231,10 @@ pub(crate) fn mirror_now_batch(handles: &mut Vec<u64>, after: impl Fn(u64) + Syn
         handles.sort_unstable();
         handles.dedup();
     }
-    const PARALLEL_THRESHOLD: usize = 48;
-    if handles.len() < PARALLEL_THRESHOLD {
-        for &handle in handles.iter() {
-            mirror_now(handle);
-            after(handle);
-        }
-        return;
+    for &handle in handles.iter() {
+        mirror_now(handle);
+        after(handle);
     }
-    let workers = (handles.len() / PARALLEL_THRESHOLD).clamp(2, 4);
-    let chunk_size = handles.len().div_ceil(workers);
-    std::thread::scope(|s| {
-        for chunk in handles.chunks(chunk_size) {
-            let after_ref = &after;
-            s.spawn(move || {
-                for &handle in chunk {
-                    mirror_now(handle);
-                    after_ref(handle);
-                }
-            });
-        }
-    });
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
