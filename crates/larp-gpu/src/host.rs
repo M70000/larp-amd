@@ -2069,9 +2069,22 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
-        let native_half = rdna2 && crate::half_probe::matches(&device, &queue).unwrap_or(false);
+        let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
+        let native16_ops = {
+            let mut opts4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut opts4).cast(),
+                    size_of_val(&opts4) as u32,
+                )
+                .is_ok()
+                && opts4.Native16BitShaderOpsSupported.as_bool()
+        };
+        let native_half_ops = is_amd && native16_ops;
         larp_shader::emit::half_convert::set_native(native_half);
-        tracing::info!(native_half, "host shader half-float conversion");
+        larp_shader::emit::half_convert::set_native_ops(native_half_ops);
+        tracing::info!(native_half, native_half_ops, "host shader half-float conversion and native 16-bit ALU");
 
         if is_amd {
             let driver = adapter
