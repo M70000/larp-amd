@@ -621,14 +621,10 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-<<<<<<< HEAD
 /// A worker, the `number`th: runs the next read of the most deserving
 /// queue.
 fn work(scheduler: &'static Scheduler, number: usize) {
     WORKER.set(Some(number));
-=======
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -637,7 +633,6 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
->>>>>>> b4ac9ec (perf(hle/dstorage): fix HoL staging blocking with fairness bound and cap workers by installed RAM (#1549))
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
