@@ -73,6 +73,28 @@ const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
+
+/// Per host slot: the pad there is a PlayStation one (DualShock 4,
+/// DualSense), so the menu names its buttons as printed on it (cross,
+/// circle, L1, Options) rather than as on an Xbox pad.
+static PLAYSTATION: [std::sync::atomic::AtomicBool; PADS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
+
+fn set_playstation(slot: usize, on: bool) {
+    if let Some(s) = PLAYSTATION.get(slot) {
+        s.store(on, Ordering::Relaxed);
+    }
+}
+
+fn is_playstation(slot: usize) -> bool {
+    PLAYSTATION.get(slot).is_some_and(|s| s.load(Ordering::Relaxed))
+}
+
+/// Whether a pad's name, as SDL gives it, is a PlayStation pad's.
+fn playstation_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["ps3", "ps4", "ps5", "dualshock", "dualsense", "playstation", "sony"].iter().any(|n| name.contains(n))
+}
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
@@ -331,13 +353,14 @@ fn menu_input(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([
         .fold(0, |all, (_, action)| all | action);
     // Once, at the first pad: how to open the menu from it.
     static PAD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if pads.iter().any(Option::is_some) && !PAD_SEEN.swap(true, Ordering::Relaxed) {
-        larp_gpu::screenshot::note_for(
-            larp_core::i18n::text("menu.pad_hint").to_owned(),
-            std::time::Duration::from_secs(6),
-        );
+    if let Some(first) = pads.iter().position(Option::is_some)
+        && !PAD_SEEN.swap(true, Ordering::Relaxed)
+    {
+        let key = if is_playstation(first) { "menu.pad_hint_ps" } else { "menu.pad_hint" };
+        larp_gpu::screenshot::note_for(larp_core::i18n::text(key).to_owned(), std::time::Duration::from_secs(6));
     }
-    for pad in pads.iter_mut().flatten() {
+    for (slot, pad) in pads.iter_mut().enumerate() {
+        let Some(pad) = pad else { continue };
         // Controller toggle for the F10 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
@@ -364,6 +387,9 @@ fn menu_input(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([
         }
         if pad.pressed() {
             held |= menu::FROM_PAD;
+            if is_playstation(slot) {
+                held |= menu::FROM_PLAYSTATION;
+            }
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
@@ -1551,6 +1577,7 @@ mod host {
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                    super::set_playstation(slot, false);
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1566,6 +1593,7 @@ mod host {
                 PS_SLOT_IDS[i].load(Ordering::Relaxed)
             }) {
                 PS_SLOT_IDS[slot].store(ps_id, Ordering::Relaxed);
+                super::set_playstation(slot, true);
                 return Some(ps_pad);
             }
             PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
@@ -1702,5 +1730,23 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod pad_kind_tests {
+    use super::*;
+
+    #[test]
+    fn playstation_pads_are_told_by_name() {
+        for name in ["PS4 Controller", "PS5 Controller", "DualSense Wireless Controller", "Sony DualShock 4"] {
+            assert!(playstation_name(name), "{name}");
+        }
+        for name in ["Xbox Series X Controller", "Xbox 360 Controller", "XInput Controller"] {
+            assert!(!playstation_name(name), "{name}");
+        }
+        set_playstation(1, true);
+        assert!(is_playstation(1) && !is_playstation(0) && !is_playstation(PADS));
+        set_playstation(1, false);
     }
 }

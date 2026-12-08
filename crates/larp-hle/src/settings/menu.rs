@@ -34,6 +34,9 @@ pub const RESET: u32 = 0x2000;
 /// Set with what is held when a pad pressed something: the hints then name
 /// its buttons.
 pub const FROM_PAD: u32 = 0x8000_0000;
+/// With [`FROM_PAD`]: that pad is a PlayStation one, its buttons named so.
+pub const FROM_PLAYSTATION: u32 = 0x4000_0000;
+const FROM: u32 = FROM_PAD | FROM_PLAYSTATION;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// What repeats while held.
@@ -71,8 +74,9 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
-    /// The last press came from a pad.
+    /// The last press came from a pad, and a PlayStation one.
     pad: bool,
+    playstation: bool,
 }
 
 const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Discord];
@@ -107,14 +111,16 @@ pub fn input(held: u32, anything: bool) -> bool {
         return false;
     };
     let from_pad = held & FROM_PAD != 0;
-    let held = held & !FROM_PAD;
+    let playstation = held & FROM_PLAYSTATION != 0;
+    let held = held & !FROM;
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & SCREENSHOT != 0 {
         larp_gpu::screenshot::take();
     }
-    if pressed != 0 && from_pad != s.menu.pad {
+    if pressed != 0 && (from_pad, playstation) != (s.menu.pad, s.menu.playstation) {
         s.menu.pad = from_pad;
+        s.menu.playstation = playstation;
         if s.menu.open {
             show(s);
         }
@@ -239,6 +245,19 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+/// The hint row's text: the keyboard's, an Xbox pad's or a PlayStation
+/// pad's buttons, browsing or choosing a value.
+fn hints_key(pad: bool, playstation: bool, edit: bool) -> &'static str {
+    match (pad, playstation, edit) {
+        (true, true, true) => "menu.hints.ps_edit",
+        (true, true, false) => "menu.hints.ps_browse",
+        (true, false, true) => "menu.hints.pad_edit",
+        (true, false, false) => "menu.hints.pad_browse",
+        (false, _, true) => "menu.hints.edit",
+        (false, _, false) => "menu.hints.browse",
     }
 }
 
@@ -517,12 +536,7 @@ fn show(s: &State) {
         );
     }
     rows.push(rule());
-    let hints = match (s.menu.pad, s.menu.edit.is_some()) {
-        (true, true) => larp_core::i18n::text("menu.hints.pad_edit"),
-        (true, false) => larp_core::i18n::text("menu.hints.pad_browse"),
-        (false, true) => larp_core::i18n::text("menu.hints.edit"),
-        (false, false) => larp_core::i18n::text("menu.hints.browse"),
-    };
+    let hints = larp_core::i18n::text(hints_key(s.menu.pad, s.menu.playstation, s.menu.edit.is_some()));
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
@@ -546,7 +560,9 @@ mod tests {
 
     #[test]
     fn pad_hints_fit_the_menu() {
-        for key in ["menu.hints.pad_browse", "menu.hints.pad_edit"] {
+        assert_eq!(hints_key(true, true, false), "menu.hints.ps_browse");
+        assert_eq!(hints_key(false, true, true), "menu.hints.edit");
+        for key in ["menu.hints.pad_browse", "menu.hints.pad_edit", "menu.hints.ps_browse", "menu.hints.ps_edit"] {
             assert!(larp_core::i18n::display_width(larp_core::i18n::text(key)) <= (COLUMNS - 2) as usize, "{key}");
         }
     }

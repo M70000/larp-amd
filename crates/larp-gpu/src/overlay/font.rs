@@ -103,6 +103,20 @@ const GLYPHS: [&str; 95] = [
     "...../...../.#.../#.#.#/...#./...../...../...../.....", // ~
 ];
 
+/// Glyphs past ASCII drawn here too: the PlayStation face buttons (cross,
+/// circle, triangle, square), for the menu's hints on such a pad.
+const OWN: [(char, &str); 4] = [
+    ('\u{2715}', "...../#...#/.#.#./..#../.#.#./#...#/...../...../....."), // ✕
+    ('\u{25CB}', "...../.###./#...#/#...#/#...#/.###./...../...../....."), // ○
+    ('\u{25B3}', "...../..#../..#../.#.#./.#.#./#####/...../...../....."), // △
+    ('\u{25A1}', "...../#####/#...#/#...#/#...#/#####/...../...../....."), // □
+];
+
+/// Whether `c` past ASCII is one of the font's own glyphs ([`OWN`]).
+pub(crate) fn own(c: char) -> bool {
+    OWN.iter().any(|(o, _)| *o == c)
+}
+
 /// A glyph's size before smoothing.
 pub(crate) const WIDTH: usize = 5;
 pub(crate) const HEIGHT: usize = 9;
@@ -111,11 +125,13 @@ pub(crate) const HEIGHT: usize = 9;
 /// what the font does not have.
 fn rows(c: char) -> [u8; HEIGHT] {
     let code = c as u32;
-    if !(0x20..0x7F).contains(&code) {
-        return [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0, 0];
-    }
+    let text = match OWN.iter().find(|(o, _)| *o == c) {
+        Some((_, text)) => *text,
+        None if (0x20..0x7F).contains(&code) => GLYPHS[(code - 0x20) as usize],
+        None => return [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0, 0],
+    };
     let mut out = [0u8; HEIGHT];
-    for (row, text) in GLYPHS[(code - 0x20) as usize]
+    for (row, text) in text
         .split('/')
         .enumerate()
         .take(HEIGHT)
@@ -422,5 +438,22 @@ mod windows_gdi {
         }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
+    }
+}
+
+#[cfg(test)]
+mod own_glyph_tests {
+    use super::*;
+
+    #[test]
+    fn the_playstation_glyphs_are_drawn_not_boxed() {
+        let boxed = rows('\u{2603}');
+        for (c, text) in OWN {
+            assert!(own(c));
+            assert_eq!(text.split('/').count(), HEIGHT, "{c}");
+            assert!(text.split('/').all(|r| r.len() == WIDTH), "{c}");
+            assert_ne!(rows(c), boxed, "{c}");
+        }
+        assert!(!own('A'));
     }
 }
