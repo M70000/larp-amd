@@ -94,7 +94,23 @@ pub(crate) fn matches(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Resu
             End: size as usize,
         };
         readback.Map(0, Some(&range), Some(&mut mapped))?;
-        let matched = std::slice::from_raw_parts(mapped.cast::<[u32; 2]>(), expected.len()) == expected;
+        let actual = std::slice::from_raw_parts(mapped.cast::<[u32; 2]>(), expected.len());
+        let matched = actual == expected;
+        if !matched {
+            let mismatches: Vec<String> = actual
+                .iter()
+                .zip(expected.iter())
+                .enumerate()
+                .filter(|(_, (a, e))| a != e)
+                .take(8)
+                .map(|(i, (a, e))| format!("#{i}: got=[{:#x},{:#x}] expected=[{:#x},{:#x}]", a[0], a[1], e[0], e[1]))
+                .collect();
+            tracing::info!(
+                total = expected.len(),
+                first_mismatches = mismatches.join("; "),
+                "host shader half-float conversion probe mismatch"
+            );
+        }
         readback.Unmap(0, Some(&D3D12_RANGE::default()));
         Ok(matched)
     }

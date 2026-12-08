@@ -2157,13 +2157,12 @@ pub(super) fn host_is_amd() -> bool {
 
 /// Whether `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` emit
 /// plain IEEE `fmul`/`fmad` instead of the 5-instruction `0 * x == 0` select
-/// guard: on by default on AMD GPUs (`host_is_amd`), off on non-AMD, override
-/// via `LARP_FAST_LEGACY_MUL=0|1`.
+/// guard: off by default (opt-in via `LARP_FAST_LEGACY_MUL=1`), since plain
+/// `fmul` turns `0 * inf` and `0 * NaN` into `NaN` rather than `+0`.
 pub(super) fn fast_legacy_mul() -> bool {
     match std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref().map(str::trim) {
         Some("1") => true,
-        Some("0") => false,
-        _ => host_is_amd(),
+        _ => false,
     }
 }
 
@@ -5184,7 +5183,7 @@ impl<'a> Lower<'a> {
         if super::half_convert::native() {
             return self.s.narrow_native(self.cur, f, rtz);
         }
-        if super::half_convert::native_ops() && (rtz || fast_legacy_mul()) {
+        if super::half_convert::native_ops() && rtz {
             return self.s.narrow_native(self.cur, f, true);
         }
         let c = self.cur;

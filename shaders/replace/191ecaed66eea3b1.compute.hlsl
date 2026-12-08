@@ -200,8 +200,8 @@ float fsub(float a, float b) { return a - b; }
 float fmul(float a, float b) { return a * b; }
 float fneg(float a) { return -a; }
 float fmad(float a, float b, float c) { return mad(a, b, c); }
-// v_mul_legacy_f32: plain multiply enables FMA/VOPD fusion on RDNA 3.
-float mul_legacy(float a, float b) { return a * b; }
+// v_mul_legacy_f32: 0 times anything is +0.
+float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 // v_max_f32 / v_min_f32: hardware max/min matches RDNA directly.
 float vmax(float a, float b) { return max(a, b); }
 float vmin(float a, float b) { return min(a, b); }
@@ -209,11 +209,14 @@ float pmax(float a, float b) { return max(a, b); }
 float pmin(float a, float b) { return min(a, b); }
 float max_zero(float x) { return max(x, 0.0f); }
 bool is_nan(float x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; }
+// v_med3_f32: with a NaN among them, the least of the three.
 float med3_f32(float a, float b, float c)
 {
-    float lo = min(a, b);
-    float hi = max(a, b);
-    return max(lo, min(hi, c));
+    precise float lo = min(a, b);
+    precise float hi = max(a, b);
+    precise float median = max(lo, min(hi, c));
+    precise float least = min(lo, c);
+    return (is_nan(a) || is_nan(b) || is_nan(c)) ? least : median;
 }
 float rcp_(float a) { return rcp(a); }
 float rsq_(float a) { return rsqrt(a); }
