@@ -1017,11 +1017,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
-    let _prof = crate::prof::scope(crate::prof::Bucket::Barriers);
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
+        static STATED: std::cell::RefCell<Vec<([u32; 6], u32, usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     READ.with_borrow_mut(|read| {
+        let prof_read = crate::prof::scope(crate::prof::Bucket::BarriersRead);
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1042,16 +1043,29 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        if !read.textures.is_empty() {
+            STATED.with_borrow_mut(|buf| {
+                buf.clear();
+                buf.extend(
+                    read.textures
+                        .iter()
+                        .zip(&read.says)
+                        .map(|(t, &(at, says))| (t.sub, t.layout[1], at, says)),
+                );
+                list.stated_batch(&read.copies, buf);
+            });
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        drop(prof_read);
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            {
+                let _prof_d3d = crate::prof::scope(crate::prof::Bucket::BarriersD3d12);
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
