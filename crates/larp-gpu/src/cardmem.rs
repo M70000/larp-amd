@@ -159,7 +159,8 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let vm = crate::host::host().and_then(|h| h.video_memory());
+    l.figures = vm.map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -169,8 +170,49 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let (Some(f), Some([_, _, _, shared_used])) = (l.figures, vm) {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        static LAST_LOG: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        let over_budget = f.used > f.budget;
+        let should_log = {
+            let mut g = LAST_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let due = match *g {
+                None => true,
+                Some((prev, prev_over)) => {
+                    (over_budget && !prev_over)
+                        || (over_budget && now.duration_since(prev) >= Duration::from_secs(15))
+                        || now.duration_since(prev) >= Duration::from_secs(60)
+                }
+            };
+            if due {
+                *g = Some((now, over_budget));
+            }
+            due
+        };
+        if should_log {
+            if over_budget {
+                tracing::warn!(
+                    local_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    target_mb = f.target() >> 20,
+                    shared_mb = shared_used >> 20,
+                    texheaps_mb = l.heaps >> 20,
+                    "card memory: OVER BUDGET (VRAM spilling to shared RAM)"
+                );
+            } else {
+                tracing::info!(
+                    local_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    target_mb = f.target() >> 20,
+                    shared_mb = shared_used >> 20,
+                    texheaps_mb = l.heaps >> 20,
+                    "card memory: telemetry"
+                );
+            }
+        }
     }
     (l.figures, l.heaps)
 }

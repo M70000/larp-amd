@@ -7250,13 +7250,10 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
-        let due = crate::texevents::due();
+        let mut due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
-            }
+            crate::descriptor::mirror_now_batch(&mut due, crate::texevents::tried);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -7365,9 +7362,8 @@ impl Host {
                 retire(buffer);
             }
         }
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
-        }
+        let mut mirrors = drained.mirrors;
+        crate::descriptor::mirror_now_batch(&mut mirrors, |_| {});
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):

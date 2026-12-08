@@ -219,6 +219,41 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Deduplicates and mirrors a batch of shader-visible descriptor handles on
+/// drain (`Host::texture_send` / `Host::texture_drain`). Large batches
+/// (`>= 48` handles) fan out across up to 4 scoped worker threads using
+/// `HostHeap`'s 64 striped locks and `VIEWS`'s `RwLock` read path.
+pub(crate) fn mirror_now_batch(handles: &mut Vec<u64>, after: impl Fn(u64) + Sync) {
+    if handles.is_empty() {
+        return;
+    }
+    if handles.len() > 1 {
+        handles.sort_unstable();
+        handles.dedup();
+    }
+    const PARALLEL_THRESHOLD: usize = 48;
+    if handles.len() < PARALLEL_THRESHOLD {
+        for &handle in handles.iter() {
+            mirror_now(handle);
+            after(handle);
+        }
+        return;
+    }
+    let workers = (handles.len() / PARALLEL_THRESHOLD).clamp(2, 4);
+    let chunk_size = handles.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        for chunk in handles.chunks(chunk_size) {
+            let after_ref = &after;
+            s.spawn(move || {
+                for &handle in chunk {
+                    mirror_now(handle);
+                    after_ref(handle);
+                }
+            });
+        }
+    });
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
@@ -580,7 +615,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -717,7 +752,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -991,7 +1026,13 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// Every build's memory line (`crate::shadow::memory_line`), once a minute:
@@ -1004,7 +1045,7 @@ fn words_for(view: View) -> [u32; 2] {
 /// its room (`memory allocation of 4563402752 bytes failed` is 2^25 entries
 /// of 136 bytes).
 pub(crate) fn views_counts() -> [u64; 8] {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     [
         views.shapes as u64,
         SHAPES as u64,
@@ -1037,7 +1078,7 @@ fn the_views_counts_are_lengths_within_their_room() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1476,7 +1517,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1512,7 +1553,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
