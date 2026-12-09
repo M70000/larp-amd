@@ -1754,6 +1754,12 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// The base GPU virtual address of the underlying host buffer
+    /// (cached at construction; avoids repeated `GetGPUVirtualAddress()` COM calls).
+    pub(crate) fn gpu_base(&self) -> u64 {
+        self.gpu
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)

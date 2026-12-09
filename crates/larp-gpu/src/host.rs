@@ -52,8 +52,10 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 thread_local! {
@@ -2293,6 +2295,13 @@ pub(crate) struct HostList {
     /// by raw pointer: [`HostList::keep`] hits here with a single relaxed load
     /// and no lock. Cleared alongside `deferred` in [`HostList::clear`].
     kept_lately: [std::sync::atomic::AtomicUsize; 64],
+    /// Texture/resource keys already seen in `Deferred::textures`, direct-mapped:
+    /// [`HostList::first_use`] returns `false` with a single relaxed load and no lock.
+    textures_lately: [std::sync::atomic::AtomicUsize; 64],
+    /// Host textures whose last recorded use in this list is `TEXTURE_READ`,
+    /// direct-mapped by `Arc::as_ptr`: repeat read-only [`HostList::uses`] calls
+    /// return `false` without locking `self.named`. Invalidated on writes and reset.
+    read_lately: [std::sync::atomic::AtomicUsize; 64],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6697,6 +6706,8 @@ impl Host {
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
+                textures_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
+                read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10407,13 +10418,15 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
-                TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
-                }
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+                // SAFETY: plain queries of live heaps (constant for the heap's lifetime).
+                let (rtv_start, dsv_start) = unsafe {
+                    (rtvs.GetCPUDescriptorHandleForHeapStart(), dsvs.GetCPUDescriptorHandleForHeapStart())
+                };
+                TargetViews { _rtvs: rtvs, _dsvs: dsvs, rtv_start, dsv_start }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (views.rtv_start, views.dsv_start)
         })
     }
 
@@ -10678,12 +10691,20 @@ impl HostList {
             for kept in &self.kept_lately {
                 kept.store(0, Ordering::Relaxed);
             }
+            for tex in &self.textures_lately {
+                tex.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for r in &self.read_lately {
+                r.store(0, Ordering::Relaxed);
+            }
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_pending_barriers.store(false, Ordering::Relaxed);
@@ -10729,6 +10750,14 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        let write = wanted & WRITE_STATES != 0;
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let read_slot = &self.read_lately[(copy_ptr >> 6) & 63];
+        let is_plain_read = !write && copy.rest().is_none() && !crate::copyback::writes(legal);
+        #[cfg(not(feature = "diagnostics"))]
+        if is_plain_read && read_slot.load(Ordering::Relaxed) == copy_ptr {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -10741,11 +10770,10 @@ impl HostList {
         }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -10753,6 +10781,11 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if is_plain_read {
+                read_slot.store(copy_ptr, Ordering::Relaxed);
+            } else if write {
+                read_slot.store(0, Ordering::Relaxed);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -11943,6 +11976,15 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
+        if key != 0 {
+            let lately = &self.textures_lately[(key >> 5) & 63];
+            if lately.load(Ordering::Relaxed) == key {
+                return false;
+            }
+            let first = self.deferred().textures.insert(key);
+            lately.store(key, Ordering::Relaxed);
+            return first;
+        }
         self.deferred().textures.insert(key)
     }
 
