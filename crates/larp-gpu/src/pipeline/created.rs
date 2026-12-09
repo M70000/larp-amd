@@ -66,12 +66,14 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// A line is the key and the session it was last drawn in (`<key> <session>`);
 /// a line of the first builds has the key alone ([`drawn_list`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
-/// The most entries the drawn list keeps, the most recently drawn first: each
-/// kept pipeline holds its driver code in memory for the run (some 150 to 200
-/// KB of the host's and 70 KB of the card's each, measured on an RX 7800 XT).
-const DRAWN_CAP: usize = 6000;
+/// Default most entries the drawn list keeps, the most recently drawn first:
+/// each kept pipeline holds its driver code in memory for the run (some 150 to
+/// 200 KB of the host's and 70 KB of the card's each, measured on an RX 7800 XT).
+/// Raised from 6,000 to 12,000 so multi-area sessions (9,000+ unique drawn PSOs)
+/// do not evict and re-materialize pipelines on the fly (`LARP_DRAWN_CAP` overrides).
+const DRAWN_CAP: usize = 12_000;
 /// Sessions an entry of the drawn list stays without being drawn again.
-const DRAWN_AGE: u32 = 10;
+const DRAWN_AGE: u32 = 20;
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
 /// (`make::hold_drawn`). Appended to, never aged or capped: the title's
@@ -507,13 +509,23 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
 /// The drawn list as this run reads it once ([`drawn_list`] of
 /// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
 /// first save writes it back so ([`save`]).
+fn drawn_cap() -> usize {
+    parse_drawn_cap(std::env::var("LARP_DRAWN_CAP").ok().as_deref())
+}
+
+fn parse_drawn_cap(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DRAWN_CAP, |n| n.clamp(500, 64_000))
+}
+
 fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
     static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
     KEPT.get_or_init(|| {
         let text = super::blobs::dir()
             .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
             .unwrap_or_default();
-        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+        drawn_list(&text, drawn_cap(), DRAWN_AGE)
     })
 }
 
@@ -765,7 +777,7 @@ mod tests {
         }
         let (kept, session) = drawn_list(&many, DRAWN_CAP, DRAWN_AGE);
         assert_eq!(kept.len(), DRAWN_CAP);
-        assert_eq!(session, 8);
+        assert_eq!(session, 2 + ((DRAWN_CAP + 499) / 1000) as u32);
         let written: String = kept.iter().map(|(key, n)| format!("{key} {n}\n")).collect();
         let (again, session_again) = drawn_list(&written, DRAWN_CAP, DRAWN_AGE);
         assert_eq!(session_again, session);
@@ -774,6 +786,16 @@ mod tests {
         a.sort();
         b.sort();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn parse_drawn_cap_clamps_and_defaults() {
+        assert_eq!(parse_drawn_cap(None), DRAWN_CAP);
+        assert_eq!(parse_drawn_cap(Some("")), DRAWN_CAP);
+        assert_eq!(parse_drawn_cap(Some("abc")), DRAWN_CAP);
+        assert_eq!(parse_drawn_cap(Some("100")), 500);
+        assert_eq!(parse_drawn_cap(Some(" 16000 ")), 16_000);
+        assert_eq!(parse_drawn_cap(Some("999999")), 64_000);
     }
 
     #[test]
