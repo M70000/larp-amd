@@ -1104,7 +1104,7 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
@@ -1124,7 +1124,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(256);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -1156,26 +1156,36 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
+        if !retired.iter().any(|(at, _)| *at <= finished) {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
+            let mut done = Vec::new();
+            let mut i = 0;
+            while i < retired.len() {
+                if retired[i].0 <= finished {
+                    done.push(retired.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
             done
         }
     };
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
+        if !retired.iter().any(|(at, ..)| *at <= finished) {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < retired.len() {
+            if retired[i].0 <= finished {
+                done.push(retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         done
     };
     if release_done.is_empty() {
@@ -9904,21 +9914,33 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        thread_local! {
+            static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> = std::cell::RefCell::new(FastSet::default());
+        }
+        let mut cleared_sent_objects = false;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
+            if !used.is_empty() {
+                SENT_OBJECTS.with(|cell| {
+                    let mut sent_objects = cell.borrow_mut();
+                    if !cleared_sent_objects {
+                        sent_objects.reuse();
+                        cleared_sent_objects = true;
+                    }
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
+                    }
+                });
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
@@ -10010,29 +10032,24 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let deferred = l.deferred();
+                for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                if !deferred.writes.is_empty() {
                     let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+                    writes.reserve(deferred.writes.len());
+                    for &(at, what, bytes) in &deferred.writes {
+                        writes.push((at, what, bytes, mark));
+                    }
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
