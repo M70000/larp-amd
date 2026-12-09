@@ -2289,6 +2289,10 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// COM objects the list already holds (`Deferred::kept_ids`), direct-mapped
+    /// by raw pointer: [`HostList::keep`] hits here with a single relaxed load
+    /// and no lock. Cleared alongside `deferred` in [`HostList::clear`].
+    kept_lately: [std::sync::atomic::AtomicUsize; 64],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4973,6 +4977,7 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
+#[cfg(feature = "diagnostics")]
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
@@ -4985,6 +4990,7 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 /// not copied, so in neither count of copies), and those still copied on
 /// the card: of a piece a program was declared to write, with no scratch
 /// memory.
+#[cfg(feature = "diagnostics")]
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
@@ -6690,6 +6696,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10668,6 +10675,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -11879,15 +11889,21 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    pub(crate) fn keep(&self, object: &impl Interface) -> bool {
+        let id = object.as_raw() as usize;
+        let lately = &self.kept_lately[(id >> 5) & 63];
+        if lately.load(Ordering::Relaxed) == id {
+            return false;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
+        let first = deferred.kept_ids.insert(id);
+        if first && let Ok(object) = object.cast::<windows::core::IUnknown>() {
             deferred.kept.push(object);
         }
+        lately.store(id, Ordering::Relaxed);
+        first
     }
 
     #[cfg(test)]
