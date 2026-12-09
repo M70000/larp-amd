@@ -156,10 +156,12 @@ const SMALL_COPY_MAX: usize = 1024;
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Leaf SSE2 forward copy for `<= SMALL_COPY_MAX` bytes; 0 if done, 1 if
-    /// a page faulted (part of `dst` may be written).
+    /// a page faulted (part of `dst` may be written). `src` and `dst` must not
+    /// overlap (forward copy, not `memmove`-safe).
     fn larp_read_in_place_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Copies `len` bytes from `src` to `dst` with `rep movsb`; 0 if done, 1
-    /// if a page faulted (part of `dst` may be written).
+    /// if a page faulted (part of `dst` may be written). `src` and `dst` must
+    /// not overlap (forward copy, not `memmove`-safe).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Faulting-instruction ranges and their failure return addresses.
     static larp_read_in_place_small_start: u8;
@@ -169,10 +171,17 @@ unsafe extern "C" {
     static larp_read_in_place_fault: u8;
 }
 
+/// Copies `len` bytes forward from `src` to `dst` under the VEH backstop.
+///
+/// # Safety
+/// `dst` must be writable for `len` bytes, `[src, src + len)` and
+/// `[dst, dst + len)` must not overlap (not `memmove`-safe), and [`install`]
+/// must have registered the vectored handler.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH is installed.
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes, `src` and
+    // `dst` do not overlap, and VEH is installed.
     unsafe {
         if len <= SMALL_COPY_MAX {
             larp_read_in_place_small(dst, src, len) == 0
@@ -376,7 +385,8 @@ pub(crate) fn steps_line(frames: f64) {
 /// rectangle expansion at submission: `crate::draw`). False if a page
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
-/// is mapped writable memory of ours of `len` bytes.
+/// is mapped writable memory of ours of `len` bytes that does not overlap
+/// `[src, src + len)` (forward copy, not `memmove`-safe).
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -396,7 +406,8 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
 /// through the kernel. `dst` is mapped writable memory of ours of `len`
-/// bytes.
+/// bytes that does not overlap `[src, src + len)` (forward copy, not
+/// `memmove`-safe).
 ///
 /// A source that views the runtime mapped show whole is read in place,
 /// whoever reads it. The guards' rule
