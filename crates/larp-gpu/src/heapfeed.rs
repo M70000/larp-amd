@@ -634,16 +634,28 @@ fn send_big(start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Re
     };
     DEDUP[0].fetch_add(len as u64, Ordering::Relaxed);
     DEDUP[2].fetch_add(1, Ordering::Relaxed);
-    if conflicted {
+    let permitted = outside(from, to, &feed.cards_own);
+    let owned_changed = permitted.len() != 1 || permitted[0] != (from, to);
+    // Invalidate any overlapping cached snapshot under the commit lock before
+    // queuing (covers overlapping comparisons and partial upload failures).
+    feed.forget_sent(from, to);
+    if conflicted || owned_changed {
         DEDUP[4].fetch_add(1, Ordering::Relaxed);
         feed.scratch = now;
-        feed.forget_sent(from, to);
-        let queued = feed.queue(start, from, to, made);
-        if queued.is_ok() {
-            feed.mark_conflicts(from, to, None);
-            DEDUP[1].fetch_add(len as u64, Ordering::Relaxed);
+        let mut sent = 0;
+        for (pa, pb) in permitted {
+            if let Err(want) = feed.queue(start, pa, pb, made) {
+                if sent > 0 {
+                    feed.mark_conflicts(from, pa, None);
+                }
+                DEDUP[1].fetch_add(sent as u64, Ordering::Relaxed);
+                return Err((want, pa));
+            }
+            feed.mark_conflicts(pa, pb, None);
+            sent += pb - pa;
         }
-        return queued.map(|()| len).map_err(|want| (want, from));
+        DEDUP[1].fetch_add(sent as u64, Ordering::Relaxed);
+        return Ok(sent);
     }
     let mut sent = 0;
     for &(a, b) in &runs {
@@ -1027,9 +1039,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     // The card writes these itself: the bytes kept for large ranges there
     // are no longer what the card buffer holds (a kept range never meets
     // the set it was sent under, as announcements there are refused).
-    if !feed.last_sent.is_empty() {
+    if !feed.last_sent.is_empty() || !feed.reserving.is_empty() {
         for &(a, b) in &joined {
             feed.forget_sent(a, b);
+            feed.mark_conflicts(a, b, None);
         }
     }
     if !joined.is_empty() {
