@@ -137,8 +137,11 @@ use crate::object::This;
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
 /// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+/// Raised from 4/4 to 16/8 so shadow cascades, reflections, and briefly occluded
+/// meshes retain staged descriptors instead of being evicted and recreated every
+/// ~130 ms, and submit-thread sweep frequency is halved.
+const IDLE_FRAMES: u64 = 16;
+const SWEEP_FRAMES: u64 = 8;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2212,26 +2215,44 @@ pub(crate) fn sweep() {
     if !gone_table.is_empty() {
         retire_all(gone_table);
     }
-    for shared in &SHARED {
+    for (shard_idx, shared) in SHARED.iter().enumerate() {
+        if (shard_idx & 3) != slice {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && !shared.is_empty()
+        {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
                 .map(|(key, _)| *key)
                 .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
-            if gone.iter().any(|view| view.range.is_some())
-                && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            {
-                unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+            if !idle.is_empty() {
+                gone.reserve(idle.len());
+                for key in idle {
+                    if let Some(view) = shared.remove(&key) {
+                        gone.push(view);
+                    }
+                }
+                if gone.iter().any(|view| view.range.is_some())
+                    && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    unindexed.extend(
+                        gone.iter()
+                            .filter(|view| view.range.is_some())
+                            .filter_map(|view| ranged.remove(view.key)),
+                    );
+                }
+                count_n(N::LetGoPlaced, gone.len() as u64);
             }
-            count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
+        // Out of their map and its index, they end (skip ORDER lock when empty).
+        if !gone.is_empty() {
+            retire_all(gone.into_iter().map(Ended::Kept));
+        }
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
