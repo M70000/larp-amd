@@ -492,7 +492,10 @@ fn parse_background_workers(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(BACKGROUND_WORKERS, |n| n.clamp(1, 32))
 }
 
-const BACKGROUND_WORKERS: usize = 2;
+const BACKGROUND_WORKERS: usize = 1;
+/// Dedicated foreground workers kept alive (sleeping on `Condvar` at 0% CPU when
+/// idle) after a `drawn` hold so unseen pipeline bursts materialize in parallel.
+const FOREGROUND_WORKERS: usize = 4;
 
 /// Each worker's own thread handle (`OpenThread`, as a number; 0: none),
 /// by its index, never closed: a handle closed and its number taken again
@@ -551,19 +554,23 @@ enum Role {
 }
 
 /// What worker `index` of `workers` makes: anything while the title is
-/// held, and with an `all` hold. After a `drawn` hold (`after_drawn`) worker
-/// 0 makes only what the title asks for and the first lane, so a draw that
-/// waits finds a worker free; the next `background` make the rest too (at a
+/// held, and with an `all` hold. After a `drawn` hold (`after_drawn`) up to
+/// [`FOREGROUND_WORKERS`] workers make only what the title asks for and the
+/// first lane (sleeping idle when nothing is asked), so unseen pipeline bursts
+/// materialize in parallel; the next `background` make the rest too (at a
 /// lower priority, `workers`); the others end. A single worker makes
 /// anything.
 fn role(index: usize, workers: usize, background: usize, after_drawn: bool) -> Role {
     if !after_drawn || workers < 2 {
         return Role::Any;
     }
-    match index {
-        0 => Role::Foreground,
-        i if i <= background => Role::Any,
-        _ => Role::Leave,
+    let fg = FOREGROUND_WORKERS.min(workers.saturating_sub(background).max(1));
+    if index < fg {
+        Role::Foreground
+    } else if index < fg.saturating_add(background) {
+        Role::Any
+    } else {
+        Role::Leave
     }
 }
 
@@ -2053,15 +2060,22 @@ mod tests {
         for i in 0..12 {
             assert_eq!(role(i, 12, 2, false), Role::Any);
         }
-        // After a `drawn` hold: one for what the title waits for, two for
-        // the rest as well, the others end.
-        assert_eq!(role(0, 12, 2, true), Role::Foreground);
-        assert_eq!(role(1, 12, 2, true), Role::Any);
-        assert_eq!(role(2, 12, 2, true), Role::Any);
-        assert_eq!(role(3, 12, 2, true), Role::Leave);
+        // After a `drawn` hold: up to FOREGROUND_WORKERS for what the title waits
+        // for, `background` for the rest as well, the others end.
+        for i in 0..FOREGROUND_WORKERS {
+            assert_eq!(role(i, 12, 2, true), Role::Foreground);
+        }
+        assert_eq!(role(FOREGROUND_WORKERS, 12, 2, true), Role::Any);
+        assert_eq!(role(FOREGROUND_WORKERS + 1, 12, 2, true), Role::Any);
+        assert_eq!(role(FOREGROUND_WORKERS + 2, 12, 2, true), Role::Leave);
         assert_eq!(role(11, 12, 2, true), Role::Leave);
+        // Default background=1 keeps 4 foreground + 1 background worker.
+        assert_eq!(role(3, 12, 1, true), Role::Foreground);
+        assert_eq!(role(4, 12, 1, true), Role::Any);
+        assert_eq!(role(5, 12, 1, true), Role::Leave);
         // A single worker makes anything; more asked than there are, all stay.
         assert_eq!(role(0, 1, 2, true), Role::Any);
+        assert_eq!(role(0, 2, 5, true), Role::Foreground);
         assert_eq!(role(1, 2, 5, true), Role::Any);
     }
 
