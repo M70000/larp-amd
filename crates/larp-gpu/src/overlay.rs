@@ -9,6 +9,7 @@
 //! live frosted-glass backdrop blur of the presented frame behind the panel.
 //! When no overlay is visible, present reads a single atomic flag.
 
+mod aetos_logo;
 mod font;
 pub mod perf;
 
@@ -80,6 +81,7 @@ pub enum MenuIcon {
     Picture,
     Untested,
     Discord,
+    Mods,
 }
 
 /// One tab in the F10 settings left sidebar.
@@ -103,6 +105,8 @@ pub struct MenuItem {
     pub editing: bool,
     /// `Some(true/false)` renders a sleek frosted toggle switch alongside the value.
     pub is_toggle: Option<bool>,
+    /// True for informational list rows (e.g. F10 -> Mods): renders a clean status badge instead of a dropdown.
+    pub read_only: bool,
 }
 
 /// Structured state for the redesigned two-column sidebar F10 settings menu.
@@ -113,7 +117,6 @@ pub struct MenuView {
     pub tabs: Vec<MenuTab>,
     pub page_title: String,
     pub page_about: String,
-    pub counter: String,
     pub items: Vec<MenuItem>,
     pub scroll_top: usize,
     pub scroll_visible: usize,
@@ -123,7 +126,27 @@ pub struct MenuView {
     pub effect_tone: Tone,
     pub note: String,
     pub hints: String,
+    pub hover_tab: Option<usize>,
+    pub hover_row: Option<usize>,
 }
+
+/// Result of hit-testing a Windows client coordinate against the F10 menu layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHit {
+    Outside,
+    Inside,
+    Tab(usize),
+    Row { slot: usize, on_control: bool, control_left: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MenuBounds {
+    offset: [u32; 2],
+    back: [u32; 2],
+    scale: f32,
+}
+
+static MENU_BOUNDS: Mutex<Option<MenuBounds>> = Mutex::new(None);
 
 /// Minimalist vector icon for top toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +217,7 @@ pub fn show_menu(view: MenuView) {
 
 /// Hides the center overlay.
 pub fn hide() {
+    *MENU_BOUNDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     take_away(Place::Middle);
 }
 
@@ -457,14 +481,52 @@ impl Canvas {
         self.draw_text(text, x, y, right_x.max(0) as u32, pixel_height, style, colour, alpha_mul, traditional_cjk);
     }
 
-    /// Minimalist Aetos geometric emblem (clean double-chevron wing mark).
-    fn draw_aetos_mark(&mut self, cx: f32, cy: f32, s: f32, col: [u8; 4]) {
-        let t = (1.7 * s).max(1.2);
-        // Outer chevron peak (eagle wing silhouette).
-        self.line(cx - 6.5 * s, cy + 4.0 * s, cx, cy - 5.5 * s, t, col);
-        self.line(cx, cy - 5.5 * s, cx + 6.5 * s, cy + 4.0 * s, t, col);
-        // Inner horizontal wing bar.
-        self.line(cx - 3.6 * s, cy + 1.5 * s, cx + 3.6 * s, cy + 1.5 * s, t * 0.85, [col[0], col[1], col[2], (f32::from(col[3]) * 0.72) as u8]);
+    /// Bilinearly draws a straight-alpha RGBA bitmap onto the canvas at `(dx, dy, dw, dh)`.
+    fn draw_rgba_scaled(&mut self, src: &[u8], sw: u32, sh: u32, dx: f32, dy: f32, dw: f32, dh: f32) {
+        if sw == 0 || sh == 0 || dw <= 0.5 || dh <= 0.5 {
+            return;
+        }
+        let x0 = dx.floor().max(0.0) as u32;
+        let y0 = dy.floor().max(0.0) as u32;
+        let x1 = (dx + dw).ceil().min(self.w as f32) as u32;
+        let y1 = (dy + dh).ceil().min(self.h as f32) as u32;
+        let sample = |ix: u32, iy: u32| -> [f32; 4] {
+            let ix = ix.min(sw - 1);
+            let iy = iy.min(sh - 1);
+            let o = ((iy * sw + ix) * 4) as usize;
+            [
+                f32::from(src[o]),
+                f32::from(src[o + 1]),
+                f32::from(src[o + 2]),
+                f32::from(src[o + 3]),
+            ]
+        };
+        for py in y0..y1 {
+            let v = ((py as f32 + 0.5 - dy) / dh) * sh as f32 - 0.5;
+            let iy0 = v.floor().max(0.0) as u32;
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let fy = (v - iy0 as f32).clamp(0.0, 1.0);
+            let row = (py * self.w) as usize;
+            for px_x in x0..x1 {
+                let u = ((px_x as f32 + 0.5 - dx) / dw) * sw as f32 - 0.5;
+                let ix0 = u.floor().max(0.0) as u32;
+                let ix1 = (ix0 + 1).min(sw - 1);
+                let fx = (u - ix0 as f32).clamp(0.0, 1.0);
+                let c00 = sample(ix0, iy0);
+                let c10 = sample(ix1, iy0);
+                let c01 = sample(ix0, iy1);
+                let c11 = sample(ix1, iy1);
+                let mut out = [0u8; 4];
+                for ch in 0..4 {
+                    let top = c00[ch] + (c10[ch] - c00[ch]) * fx;
+                    let bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
+                    out[ch] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+                }
+                if out[3] > 0 {
+                    self.px[row + px_x as usize] = blend_over(self.px[row + px_x as usize], out);
+                }
+            }
+        }
     }
 
     /// Minimalist sidebar tab icon drawn with crisp anti-aliased vector strokes.
@@ -489,6 +551,16 @@ impl Canvas {
                 self.rounded_rect(cx - 7.5 * s, cy - 5.5 * s, 15.0 * s, 11.0 * s, 4.2 * s, None, Some(col));
                 self.circle(cx - 2.6 * s, cy, (1.5 * s).max(1.2), col);
                 self.circle(cx + 2.6 * s, cy, (1.5 * s).max(1.2), col);
+            }
+            MenuIcon::Mods => {
+                // Sleek stacked-layers / plugin cube icon.
+                self.line(cx, cy - 6.2 * s, cx + 7.0 * s, cy - 2.2 * s, t, col);
+                self.line(cx + 7.0 * s, cy - 2.2 * s, cx, cy + 1.8 * s, t, col);
+                self.line(cx, cy + 1.8 * s, cx - 7.0 * s, cy - 2.2 * s, t, col);
+                self.line(cx - 7.0 * s, cy - 2.2 * s, cx, cy - 6.2 * s, t, col);
+                let dim = [col[0], col[1], col[2], (f32::from(col[3]) * 0.72) as u8];
+                self.line(cx - 6.5 * s, cy + 1.5 * s, cx, cy + 5.2 * s, t, dim);
+                self.line(cx, cy + 5.2 * s, cx + 6.5 * s, cy + 1.5 * s, t, dim);
             }
         }
     }
@@ -525,6 +597,73 @@ impl Canvas {
 
 const MENU_BASE_W: f32 = 940.0;
 const MENU_BASE_H: f32 = 610.0;
+const MENU_SIDEBAR_W: f32 = 236.0;
+const MENU_TAB_TOP: f32 = 78.0;
+const MENU_TAB_H: f32 = 58.0;
+const MENU_TAB_GAP: f32 = 8.0;
+const MENU_MAIN_X: f32 = 260.0;
+const MENU_MAIN_W: f32 = MENU_BASE_W - MENU_MAIN_X - 22.0;
+const MENU_CARD_Y: f32 = 58.0;
+const MENU_CARD_H: f32 = 408.0;
+const MENU_LIST_PAD_X: f32 = 12.0;
+const MENU_LIST_PAD_Y: f32 = 10.0;
+const MENU_ROW_H: f32 = 34.0;
+const MENU_CTRL_OFF_X: f32 = 298.0;
+const MENU_CTRL_W: f32 = 204.0;
+
+/// Hit-tests a Windows client-area mouse coordinate against the active F10 menu.
+pub fn menu_hit(
+    client_x: i32,
+    client_y: i32,
+    client_w: u32,
+    client_h: u32,
+    tab_count: usize,
+    visible_rows: usize,
+) -> MenuHit {
+    if client_w == 0 || client_h == 0 {
+        return MenuHit::Outside;
+    }
+    let bounds = *MENU_BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = bounds else {
+        return MenuHit::Outside;
+    };
+    if b.scale <= 0.0 || b.back[0] == 0 || b.back[1] == 0 {
+        return MenuHit::Outside;
+    }
+    // Map client coordinates -> backbuffer coordinates -> logical menu coordinates (0..940, 0..610).
+    let bx = client_x as f32 * (b.back[0] as f32 / client_w as f32);
+    let by = client_y as f32 * (b.back[1] as f32 / client_h as f32);
+    let lx = (bx - b.offset[0] as f32) / b.scale;
+    let ly = (by - b.offset[1] as f32) / b.scale;
+    if !(0.0..=MENU_BASE_W).contains(&lx) || !(0.0..=MENU_BASE_H).contains(&ly) {
+        return MenuHit::Outside;
+    }
+    // Sidebar tabs hit test
+    if (12.0..=MENU_SIDEBAR_W - 12.0).contains(&lx) && ly >= MENU_TAB_TOP {
+        let rel_y = ly - MENU_TAB_TOP;
+        let stride = MENU_TAB_H + MENU_TAB_GAP;
+        let idx = (rel_y / stride) as usize;
+        let in_tab_y = rel_y - (idx as f32 * stride);
+        if idx < tab_count && in_tab_y <= MENU_TAB_H {
+            return MenuHit::Tab(idx);
+        }
+    }
+    // Settings / Mods rows hit test
+    let rx = MENU_MAIN_X + MENU_LIST_PAD_X;
+    let rx_end = MENU_MAIN_X + MENU_MAIN_W - MENU_LIST_PAD_X;
+    let ry_start = MENU_CARD_Y + MENU_LIST_PAD_Y;
+    if (rx..=rx_end).contains(&lx) && ly >= ry_start && ly < MENU_CARD_Y + MENU_CARD_H - 4.0 {
+        let slot = ((ly - ry_start) / MENU_ROW_H) as usize;
+        if slot < visible_rows {
+            let ctrl_x0 = rx + MENU_CTRL_OFF_X;
+            let ctrl_x1 = ctrl_x0 + MENU_CTRL_W;
+            let on_control = lx >= ctrl_x0 && lx <= ctrl_x1;
+            let control_left = on_control && lx < (ctrl_x0 + MENU_CTRL_W * 0.35);
+            return MenuHit::Row { slot, on_control, control_left };
+        }
+    }
+    MenuHit::Inside
+}
 
 fn menu_scale(back_w: u32, back_h: u32) -> Option<f32> {
     // Target crisp ~54% height on 1080p/1440p/4K, snapped to clean 0.125 increments.
@@ -579,38 +718,48 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
     let one = (1.0 * s).round().max(1.0) as u32;
 
     // --- Left Sidebar (subtle darker smoked plane + 1px hairline separator) ---
-    let sidebar_w = px(236.0);
+    let sidebar_w = px(MENU_SIDEBAR_W);
     c.fill_rect(0, 0, sidebar_w, h, [6, 7, 10, 62]);
     c.fill_rect(sidebar_w, 0, sidebar_w + one, h, [255, 255, 255, 24]);
 
-    // Brand header block (top-left of sidebar)
+    // Brand header block (top-left of sidebar) with transparent Aetos infinity logo
     let brand_h = px(64.0);
-    c.rounded_rect(18.0 * s, 16.0 * s, 32.0 * s, 32.0 * s, 8.0 * s, Some([255, 255, 255, 18]), Some([255, 255, 255, 36]));
-    c.draw_aetos_mark(34.0 * s, 32.0 * s, s * 0.95, [246, 248, 252, 238]);
+    let logo_h = 24.0 * s;
+    let logo_w = logo_h * (aetos_logo::WIDTH as f32 / aetos_logo::HEIGHT as f32);
+    c.draw_rgba_scaled(
+        aetos_logo::RGBA,
+        aetos_logo::WIDTH,
+        aetos_logo::HEIGHT,
+        16.0 * s,
+        (32.0 - 12.0) * s,
+        logo_w,
+        logo_h,
+    );
     c.draw_text(
         &view.brand,
-        pxi(60.0),
-        pxi(21.0),
-        sidebar_w.saturating_sub(px(52.0)),
-        px(17.5).max(12),
+        pxi(16.0 + (logo_w / s) + 10.0),
+        pxi(22.0),
+        sidebar_w.saturating_sub(px(50.0)),
+        px(16.5).max(12),
         TextStyle::UiSemiBold,
         [246, 248, 252],
-        0.96,
+        0.97,
         trad,
     );
     // Compact version pill ("1.0")
     let short_ver = view.version.strip_prefix("aetos-").unwrap_or(&view.version);
-    c.rounded_rect(180.0 * s, 22.0 * s, 38.0 * s, 20.0 * s, 6.0 * s, Some([255, 255, 255, 16]), Some([255, 255, 255, 28]));
+    c.rounded_rect(182.0 * s, 22.0 * s, 36.0 * s, 20.0 * s, 6.0 * s, Some([255, 255, 255, 16]), Some([255, 255, 255, 28]));
     let (vw, _) = font::measure_text(short_ver, px(11.0).max(9), TextStyle::UiSemiBold, trad);
-    let vx = pxi(199.0) - (vw as i32 / 2);
-    c.draw_text(short_ver, vx, pxi(25.0), sidebar_w - px(14.0), px(11.0).max(9), TextStyle::UiSemiBold, [220, 226, 236], 0.82, trad);
+    let vx = pxi(200.0) - (vw as i32 / 2);
+    c.draw_text(short_ver, vx, pxi(25.0), sidebar_w - px(14.0), px(11.0).max(9), TextStyle::UiSemiBold, [220, 226, 236], 0.84, trad);
     // Subtle brand bottom divider
     c.fill_rect(px(14.0), brand_h, sidebar_w - px(14.0), brand_h + one, [255, 255, 255, 16]);
 
-    // Vertical Sidebar Tabs (inspired directly by reference screenshot 3)
-    let mut tab_y = 78.0f32;
-    for tab in &view.tabs {
-        let th = 58.0f32;
+    // Vertical Sidebar Tabs (with active + mouse hover states; bottom-left footer card removed)
+    let mut tab_y = MENU_TAB_TOP;
+    for (ti, tab) in view.tabs.iter().enumerate() {
+        let th = MENU_TAB_H;
+        let hovered = view.hover_tab == Some(ti) && !tab.active;
         if tab.active {
             c.rounded_rect(
                 12.0 * s,
@@ -621,20 +770,35 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
                 Some([255, 255, 255, 24]),
                 Some([255, 255, 255, 44]),
             );
-            // Crisp monochrome left vertical indicator pill
             c.rounded_rect(15.5 * s, (tab_y + 14.0) * s, 3.0 * s, 30.0 * s, 1.5 * s, Some([250, 251, 254, 235]), None);
+        } else if hovered {
+            c.rounded_rect(
+                12.0 * s,
+                tab_y * s,
+                212.0 * s,
+                th * s,
+                10.0 * s,
+                Some([255, 255, 255, 12]),
+                Some([255, 255, 255, 22]),
+            );
         }
-        let icon_col = if tab.active { [248, 250, 254, 240] } else { [210, 216, 226, 130] };
+        let icon_col = if tab.active {
+            [248, 250, 254, 242]
+        } else if hovered {
+            [230, 234, 242, 195]
+        } else {
+            [210, 216, 226, 132]
+        };
         c.draw_menu_icon(tab.icon, 36.0 * s, (tab_y + th * 0.5) * s, s, icon_col);
         c.draw_text(
             &tab.name,
             pxi(56.0),
             pxi(tab_y + 11.0),
             sidebar_w - px(18.0),
-            px(14.0).max(11),
+            px(13.8).max(11),
             if tab.active { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
-            if tab.active { [248, 250, 254] } else { [218, 222, 230] },
-            if tab.active { 0.98 } else { 0.78 },
+            if tab.active || hovered { [248, 250, 254] } else { [218, 222, 230] },
+            if tab.active { 0.98 } else if hovered { 0.92 } else { 0.78 },
             trad,
         );
         c.draw_text(
@@ -642,49 +806,18 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
             pxi(56.0),
             pxi(tab_y + 31.0),
             sidebar_w - px(18.0),
-            px(11.2).max(9),
+            px(11.0).max(9),
             TextStyle::UiRegular,
             [188, 194, 206],
-            if tab.active { 0.68 } else { 0.44 },
+            if tab.active { 0.70 } else if hovered { 0.58 } else { 0.45 },
             trad,
         );
-        tab_y += th + 8.0;
+        tab_y += th + MENU_TAB_GAP;
     }
 
-    // Bottom Sidebar Footer Card (hardware/version + option counter pill)
-    let footer_div_y = px(534.0);
-    c.fill_rect(px(14.0), footer_div_y, sidebar_w - px(14.0), footer_div_y + one, [255, 255, 255, 16]);
-    c.rounded_rect(
-        12.0 * s,
-        548.0 * s,
-        212.0 * s,
-        46.0 * s,
-        10.0 * s,
-        Some([255, 255, 255, 12]),
-        Some([255, 255, 255, 22]),
-    );
-    c.circle(32.0 * s, 571.0 * s, 11.0 * s, [255, 255, 255, 24]);
-    c.draw_aetos_mark(32.0 * s, 571.0 * s, s * 0.65, [246, 248, 252, 230]);
-    c.draw_text(
-        &view.version,
-        pxi(50.0),
-        pxi(562.0),
-        px(164.0),
-        px(12.2).max(10),
-        TextStyle::UiSemiBold,
-        [232, 236, 244],
-        0.88,
-        trad,
-    );
-    // Right counter badge ("1 / 22")
-    c.rounded_rect(164.0 * s, 559.0 * s, 50.0 * s, 24.0 * s, 6.0 * s, Some([255, 255, 255, 16]), Some([255, 255, 255, 26]));
-    let (cw, _) = font::measure_text(&view.counter, px(11.2).max(9), TextStyle::UiRegular, trad);
-    let cx = pxi(189.0) - (cw as i32 / 2);
-    c.draw_text(&view.counter, cx, pxi(563.0), px(214.0), px(11.2).max(9), TextStyle::UiRegular, [224, 228, 236], 0.82, trad);
-
     // --- Right Main Content Pane ---
-    let main_x = 260.0f32;
-    let main_w = MENU_BASE_W - main_x - 22.0; // 658 logical px
+    let main_x = MENU_MAIN_X;
+    let main_w = MENU_MAIN_W;
     let main_r = main_x + main_w;
 
     // Top Page Title + Page Subtitle
@@ -712,8 +845,8 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
     );
 
     // Main Inner Frosted Glass Settings Card
-    let card_y = 58.0f32;
-    let card_h = 408.0f32;
+    let card_y = MENU_CARD_Y;
+    let card_h = MENU_CARD_H;
     c.rounded_rect(
         main_x * s,
         card_y * s,
@@ -724,9 +857,9 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
         Some([255, 255, 255, 24]),
     );
 
-    let row_h = 34.0f32;
-    let list_pad_x = 12.0f32;
-    let list_pad_y = 10.0f32;
+    let row_h = MENU_ROW_H;
+    let list_pad_x = MENU_LIST_PAD_X;
+    let list_pad_y = MENU_LIST_PAD_Y;
     let has_scroll = view.scroll_total > view.scroll_visible && view.scroll_visible > 0;
     let scroll_reserve = if has_scroll { 12.0f32 } else { 0.0 };
     let row_w = main_w - list_pad_x * 2.0 - scroll_reserve;
@@ -737,6 +870,7 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
             break;
         }
         let rx = main_x + list_pad_x;
+        let hovered = view.hover_row == Some(idx) && !item.selected;
         if item.selected {
             c.rounded_rect(
                 rx * s,
@@ -748,6 +882,16 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
                 Some([255, 255, 255, 54]),
             );
             c.rounded_rect((rx + 3.0) * s, (ry + 8.0) * s, 2.5 * s, (row_h - 16.0) * s, 1.25 * s, Some([248, 250, 254, 235]), None);
+        } else if hovered {
+            c.rounded_rect(
+                rx * s,
+                (ry + 1.0) * s,
+                row_w * s,
+                (row_h - 2.0) * s,
+                8.0 * s,
+                Some([255, 255, 255, 12]),
+                Some([255, 255, 255, 22]),
+            );
         } else if idx + 1 < view.items.len() {
             c.fill_rect(
                 px(rx + 8.0),
@@ -758,24 +902,60 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
             );
         }
 
-        // Left: Setting label
-        let label_col = if item.selected { [248, 250, 254] } else { [224, 228, 236] };
+        // Left: Setting or Mod label
+        let label_col = if item.selected || hovered { [248, 250, 254] } else { [224, 228, 236] };
+        let label_max = if item.read_only { rx + row_w - 190.0 } else { rx + 290.0 };
         c.draw_text(
             &item.label,
             pxi(rx + 14.0),
             pxi(ry + 8.0),
-            px(rx + 290.0),
-            px(13.5).max(10),
+            px(label_max),
+            px(13.2).max(10),
             if item.selected { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
             label_col,
-            if item.selected { 0.98 } else { 0.86 },
+            if item.selected { 0.98 } else if hovered { 0.92 } else { 0.86 },
             trad,
         );
 
-        // Middle-Right: Frosted Toggle Switch OR Frosted Dropdown Pill
-        let ctrl_x = rx + 298.0;
-        let ctrl_w = 204.0;
-        if let Some(is_on) = item.is_toggle
+        // Middle-Right: Status badge (read_only Mods tab) OR Frosted Toggle Switch OR Frosted Dropdown Pill
+        let ctrl_x = rx + MENU_CTRL_OFF_X;
+        let ctrl_w = MENU_CTRL_W;
+        if item.read_only {
+            if !item.value.is_empty() {
+                let badge_w = 104.0f32;
+                let badge_h = 22.0f32;
+                let badge_x = rx + row_w - badge_w - 12.0;
+                let badge_y = ry + (row_h - badge_h) * 0.5;
+                let vc = tone(item.value_tone);
+                let fill_a = if item.value_tone == Tone::Now { 28u8 } else { 14u8 };
+                c.rounded_rect(
+                    badge_x * s,
+                    badge_y * s,
+                    badge_w * s,
+                    badge_h * s,
+                    11.0 * s,
+                    Some([vc[0], vc[1], vc[2], fill_a]),
+                    Some([vc[0], vc[1], vc[2], 64]),
+                );
+                let (tw, _) = font::measure_text(&item.value, px(11.4).max(9), TextStyle::UiSemiBold, trad);
+                let tx = pxi(badge_x + badge_w * 0.5) - (tw as i32 / 2);
+                c.draw_text(&item.value, tx, pxi(badge_y + 3.5), px(badge_x + badge_w - 6.0), px(11.4).max(9), TextStyle::UiSemiBold, vc, 0.95, trad);
+            }
+            if !item.when.is_empty() {
+                c.draw_text_right(
+                    &item.when,
+                    pxi(rx + row_w - 126.0),
+                    pxi(ry + 9.0),
+                    pxi(rx + 260.0),
+                    px(11.4).max(9),
+                    TextStyle::UiRegular,
+                    tone(item.when_tone),
+                    0.78,
+                    trad,
+                );
+            }
+            continue;
+        } else if let Some(is_on) = item.is_toggle
             && !item.editing
         {
             // Sleek monochrome frosted toggle capsule
@@ -2160,7 +2340,15 @@ mod copy {
             return None;
         }
         let offset = match place {
-            Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
+            Place::Middle => {
+                let off = [(width - f.Width) / 2, (height - f.Height) / 2];
+                *super::MENU_BOUNDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::MenuBounds {
+                    offset: off,
+                    back: [width, height],
+                    scale: d.scale,
+                });
+                off
+            }
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
         };
@@ -2197,10 +2385,10 @@ mod tests {
                 MenuTab { name: "Picture".into(), subtitle: "Display & upscaler".into(), icon: MenuIcon::Picture, active: true },
                 MenuTab { name: "Untested".into(), subtitle: "Engine flags".into(), icon: MenuIcon::Untested, active: false },
                 MenuTab { name: "Discord".into(), subtitle: "Rich Presence".into(), icon: MenuIcon::Discord, active: false },
+                MenuTab { name: "Mods".into(), subtitle: "Load order & status".into(), icon: MenuIcon::Mods, active: false },
             ],
             page_title: "Picture".into(),
             page_about: "Read in the title's code.".into(),
-            counter: "1 / 22".into(),
             items: vec![
                 MenuItem {
                     label: "Borderless fullscreen".into(),
@@ -2211,6 +2399,7 @@ mod tests {
                     selected: true,
                     editing: false,
                     is_toggle: Some(true),
+                    read_only: false,
                 },
                 MenuItem {
                     label: "Upscaler mode".into(),
@@ -2221,6 +2410,7 @@ mod tests {
                     selected: false,
                     editing: false,
                     is_toggle: None,
+                    read_only: false,
                 },
             ],
             scroll_top: 0,
@@ -2231,9 +2421,25 @@ mod tests {
             effect_tone: Tone::Now,
             note: String::new(),
             hints: "Up/Down move   Left/Right page   Enter change   Esc close   F10 hide".into(),
+            hover_tab: None,
+            hover_row: Some(1),
         };
         let pic = raster_menu(&menu, 1.0);
         assert_eq!((pic.width, pic.height), (940, 610));
+
+        // Verify mouse hit-testing on sidebar tabs and controls
+        *MENU_BOUNDS.lock().unwrap() = Some(MenuBounds {
+            offset: [500, 200],
+            back: [1920, 1080],
+            scale: 1.0,
+        });
+        assert_eq!(menu_hit(500 + 80, 200 + 95, 1920, 1080, 4, 2), MenuHit::Tab(0));
+        assert_eq!(menu_hit(500 + 80, 200 + 290, 1920, 1080, 4, 2), MenuHit::Tab(3));
+        assert!(matches!(
+            menu_hit(500 + 620, 200 + 82, 1920, 1080, 4, 2),
+            MenuHit::Row { slot: 0, on_control: true, .. }
+        ));
+        *MENU_BOUNDS.lock().unwrap() = None;
 
         let toast = ToastView {
             icon: ToastIcon::Camera,

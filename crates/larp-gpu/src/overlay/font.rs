@@ -340,7 +340,9 @@ mod windows_gdi {
 
     const TRANSPARENT: i32 = 1;
     const ANTIALIASED_QUALITY: u32 = 4;
+    const CLEARTYPE_QUALITY: u32 = 5;
     const FW_NORMAL: i32 = 400;
+    const FW_MEDIUM: i32 = 500;
     const FW_SEMIBOLD: i32 = 600;
 
     fn installed(families: &[&str]) -> Vec<u16> {
@@ -387,7 +389,15 @@ mod windows_gdi {
                 UI_CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"]))
             }
         } else {
-            UI_LATIN.get_or_init(|| installed(&["Segoe UI Variable Text", "Segoe UI", "Inter", "Tahoma"]))
+            UI_LATIN.get_or_init(|| {
+                installed(&[
+                    "Montserrat",
+                    "Segoe UI Variable Display",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Calibri",
+                ])
+            })
         }
     }
 
@@ -403,7 +413,7 @@ mod windows_gdi {
     fn style_face_weight(text: &str, style: TextStyle, traditional_cjk: bool) -> (&'static [u16], i32) {
         let has_cjk = text.chars().any(|c| larp_core::i18n::char_width(c) == 2);
         match style {
-            TextStyle::UiRegular => (ui_face(has_cjk, traditional_cjk), FW_NORMAL),
+            TextStyle::UiRegular => (ui_face(has_cjk, traditional_cjk), FW_MEDIUM),
             TextStyle::UiSemiBold => (ui_face(has_cjk, traditional_cjk), FW_SEMIBOLD),
             TextStyle::MonoRegular => (mono_face(has_cjk, traditional_cjk), FW_NORMAL),
             TextStyle::MonoSemiBold => (mono_face(has_cjk, traditional_cjk), FW_SEMIBOLD),
@@ -432,14 +442,15 @@ mod windows_gdi {
         }
         let units: Vec<u16> = text.encode_utf16().collect();
         let (face, weight) = style_face_weight(text, style, traditional_cjk);
-        let font_px = -(pixel_height as i32).max(8);
+        // Measure at 2x supersampled height to match rasterize_string exactly.
+        let font_px = -((pixel_height * 2) as i32).max(16);
         // SAFETY: self-owned DC and font object, released before returning.
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             if dc.is_null() {
                 return ((text.chars().count() as u32) * (pixel_height / 2).max(6), pixel_height);
             }
-            let font = CreateFontW(font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
             if font.is_null() {
                 DeleteDC(dc);
                 return ((text.chars().count() as u32) * (pixel_height / 2).max(6), pixel_height);
@@ -450,10 +461,14 @@ mod windows_gdi {
             SelectObject(dc, old);
             DeleteObject(font);
             DeleteDC(dc);
-            (extent.cx.max(0) as u32, extent.cy.max(pixel_height as i32) as u32)
+            let w = ((extent.cx.max(0) as u32) + 1) / 2;
+            let h = (((extent.cy.max((pixel_height * 2) as i32) as u32) + 1) / 2).max(pixel_height);
+            (w, h)
         }
     }
 
+    /// 2x supersampled ClearType rasterizer + 2x2 subpixel box filter + optical
+    /// dark-mode gamma curve for crisp, smooth, rounded typography on frosted glass.
     pub(super) fn rasterize_string(
         text: &str,
         pixel_height: u32,
@@ -472,7 +487,7 @@ mod windows_gdi {
 
         let units: Vec<u16> = text.encode_utf16().collect();
         let (face, weight) = style_face_weight(text, style, traditional_cjk);
-        let font_px = -(pixel_height as i32).max(8);
+        let ss_font_px = -((pixel_height * 2) as i32).max(16);
 
         // SAFETY: self-owned DC, DIB section, and font object, released before returning.
         let bmp_out = unsafe {
@@ -480,7 +495,7 @@ mod windows_gdi {
             if dc.is_null() {
                 return None;
             }
-            let font = CreateFontW(font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(ss_font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
             if font.is_null() {
                 DeleteDC(dc);
                 return None;
@@ -488,14 +503,16 @@ mod windows_gdi {
             let old_font = SelectObject(dc, font);
             let mut extent = GdiSize { cx: 0, cy: 0 };
             GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut extent);
-            let w = (extent.cx.max(1) as u32) + 2;
-            let h = (extent.cy.max(pixel_height as i32) as u32) + 2;
+            let out_w = ((extent.cx.max(2) as u32) + 1) / 2 + 2;
+            let out_h = (((extent.cy.max((pixel_height * 2) as i32) as u32) + 1) / 2) + 2;
+            let ss_w = out_w * 2;
+            let ss_h = out_h * 2;
 
             let info = BitmapInfo {
                 header: BitmapInfoHeader {
                     size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    width: w as i32,
-                    height: -(h as i32),
+                    width: ss_w as i32,
+                    height: -(ss_h as i32),
                     planes: 1,
                     bit_count: 32,
                     compression: 0,
@@ -519,20 +536,43 @@ mod windows_gdi {
                 return None;
             }
             let old_bmp = SelectObject(dc, dib);
-            let total = (w * h) as usize;
-            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
+            let total_ss = (ss_w * ss_h) as usize;
+            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total_ss);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, 0x00FF_FFFF);
-            TextOutW(dc, 1, 1, units.as_ptr(), units.len() as i32);
+            TextOutW(dc, 2, 2, units.as_ptr(), units.len() as i32);
             GdiFlush();
 
-            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
-            let mut alpha = Vec::with_capacity(total);
-            for &pixel in raw {
-                let r = (pixel >> 16) & 0xFF;
-                let g = (pixel >> 8) & 0xFF;
-                let b = pixel & 0xFF;
-                alpha.push(((r + 2 * g + b) / 4) as u8);
+            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total_ss);
+            let mut alpha = Vec::with_capacity((out_w * out_h) as usize);
+            let gamma = if matches!(style, TextStyle::MonoRegular | TextStyle::MonoSemiBold) {
+                0.78f32
+            } else {
+                0.74f32
+            };
+            let sample = |x: u32, y: u32| -> u32 {
+                let p = raw[(y * ss_w + x) as usize];
+                let r = (p >> 16) & 0xFF;
+                let g = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
+                (r + g + b) / 3
+            };
+            for oy in 0..out_h {
+                let sy = oy * 2;
+                for ox in 0..out_w {
+                    let sx = ox * 2;
+                    let avg = (sample(sx, sy)
+                        + sample(sx + 1, sy)
+                        + sample(sx, sy + 1)
+                        + sample(sx + 1, sy + 1)) as f32
+                        / (4.0 * 255.0);
+                    let corrected = if avg <= 0.002 {
+                        0u8
+                    } else {
+                        (avg.powf(gamma) * 255.0).round().clamp(0.0, 255.0) as u8
+                    };
+                    alpha.push(corrected);
+                }
             }
 
             SelectObject(dc, old_bmp);
@@ -540,7 +580,11 @@ mod windows_gdi {
             SelectObject(dc, old_font);
             DeleteObject(font);
             DeleteDC(dc);
-            TextBitmap { width: w, height: h, alpha }
+            TextBitmap {
+                width: out_w,
+                height: out_h,
+                alpha,
+            }
         };
 
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());

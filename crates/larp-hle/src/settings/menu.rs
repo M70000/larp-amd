@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, MenuIcon, MenuItem, MenuTab, MenuView, Tone};
+use larp_gpu::overlay::{self, MenuHit, MenuIcon, MenuItem, MenuTab, MenuView, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
 
@@ -48,13 +48,16 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 11;
 
+const TAB_COUNT: usize = 4;
+const MODS_TAB: usize = 3;
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
     page: usize,
-    /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGES.len()],
-    top: [usize; PAGES.len()],
+    /// Per tab: the option/mod the cursor is on and the first one shown.
+    cursor: [usize; TAB_COUNT],
+    top: [usize; TAB_COUNT],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -69,15 +72,163 @@ pub(super) struct Menu {
     /// The last press came from a pad, and a PlayStation one.
     pad: bool,
     playstation: bool,
+    /// Cached installed mod list (refreshed whenever the menu opens or Mods tab is selected).
+    mods: Vec<larp_core::mods::ModEntry>,
+    /// Mouse hover state (tab index and visible row slot).
+    hover_tab: Option<usize>,
+    hover_row: Option<usize>,
 }
 
 const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Discord];
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
+    if page >= PAGES.len() {
+        return Vec::new();
+    }
     (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == PAGES[page])
         .collect()
+}
+
+fn page_len(s: &State, page: usize) -> usize {
+    if page == MODS_TAB {
+        s.menu.mods.len()
+    } else {
+        on_page(s, page).len()
+    }
+}
+
+fn clamp_scroll(s: &mut State, page: usize) {
+    let len = page_len(s, page);
+    if len == 0 {
+        s.menu.cursor[page] = 0;
+        s.menu.top[page] = 0;
+        return;
+    }
+    let at = s.menu.cursor[page].min(len - 1);
+    s.menu.cursor[page] = at;
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+    let max_top = len.saturating_sub(VISIBLE);
+    if *top > max_top {
+        *top = max_top;
+    }
+}
+
+/// Handles mouse hover inside the F10 menu window. Returns true if consumed.
+pub fn mouse_move(client_x: i32, client_y: i32, client_w: u32, client_h: u32) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    if !s.menu.open {
+        return false;
+    }
+    let visible = page_len(s, s.menu.page).saturating_sub(s.menu.top[s.menu.page]).min(VISIBLE);
+    let (ht, hr) = match overlay::menu_hit(client_x, client_y, client_w, client_h, TAB_COUNT, visible) {
+        MenuHit::Tab(i) => (Some(i), None),
+        MenuHit::Row { slot, .. } => (None, Some(slot)),
+        MenuHit::Inside | MenuHit::Outside => (None, None),
+    };
+    if ht != s.menu.hover_tab || hr != s.menu.hover_row {
+        s.menu.hover_tab = ht;
+        s.menu.hover_row = hr;
+        show(s);
+    }
+    true
+}
+
+/// Handles mouse click inside the F10 menu window (`right` = right mouse button).
+pub fn mouse_button(client_x: i32, client_y: i32, client_w: u32, client_h: u32, right: bool) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    if !s.menu.open {
+        return false;
+    }
+    let page = s.menu.page;
+    let visible = page_len(s, page).saturating_sub(s.menu.top[page]).min(VISIBLE);
+    match overlay::menu_hit(client_x, client_y, client_w, client_h, TAB_COUNT, visible) {
+        MenuHit::Tab(tab_idx) => {
+            if !right && tab_idx < TAB_COUNT {
+                s.menu.page = tab_idx;
+                s.menu.edit = None;
+                s.menu.note = None;
+                s.menu.hover_row = None;
+                if tab_idx == MODS_TAB {
+                    s.menu.mods = larp_core::mods::discover();
+                }
+                clamp_scroll(s, tab_idx);
+                show(s);
+            }
+        }
+        MenuHit::Row { slot, on_control, control_left } => {
+            let target_idx = s.menu.top[page] + slot;
+            let len = page_len(s, page);
+            if target_idx >= len {
+                return true;
+            }
+            let was_selected = s.menu.cursor[page] == target_idx;
+            s.menu.cursor[page] = target_idx;
+            s.menu.edit = None;
+            s.menu.note = None;
+            if page != MODS_TAB && (on_control || was_selected || right) {
+                let list = on_page(s, page);
+                if let Some(&o) = list.get(target_idx) {
+                    if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                        s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+                    } else if let Some(cur_on) = toggle_state(&s.opts[o], s.opts[o].wanted) {
+                        // Flip boolean switch immediately on click.
+                        let target_text = if cur_on { "off" } else { "on" };
+                        if let Some(ci) = s.opts[o].def.choices.iter().position(|c| c.text == target_text) {
+                            change(s, o, Some(ci));
+                        }
+                    } else {
+                        // Cycle dropdown/combobox: right-click or left side steps backwards, left-click steps forward.
+                        let n = s.opts[o].def.choices.len() + 1;
+                        let act = if right || control_left { VALUE_PREV } else { VALUE_NEXT };
+                        let to = stepped(index(s.opts[o].wanted), n, act);
+                        change(s, o, pick(to));
+                    }
+                }
+            }
+            clamp_scroll(s, page);
+            show(s);
+        }
+        MenuHit::Inside | MenuHit::Outside => {}
+    }
+    true
+}
+
+/// Handles mouse wheel scrolling inside the F10 menu (`delta > 0` scrolls up).
+pub fn mouse_wheel(delta: i16) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    if !s.menu.open || delta == 0 {
+        return s.menu.open;
+    }
+    let page = s.menu.page;
+    let len = page_len(s, page);
+    if len == 0 {
+        return true;
+    }
+    let steps = ((i32::from(delta).abs() + 60) / 120).clamp(1, 3) as usize;
+    let max_top = len.saturating_sub(VISIBLE);
+    if delta > 0 {
+        s.menu.top[page] = s.menu.top[page].saturating_sub(steps);
+        if s.menu.cursor[page] >= s.menu.top[page] + VISIBLE {
+            s.menu.cursor[page] = (s.menu.top[page] + VISIBLE - 1).min(len - 1);
+        }
+    } else {
+        s.menu.top[page] = (s.menu.top[page] + steps).min(max_top);
+        if s.menu.cursor[page] < s.menu.top[page] {
+            s.menu.cursor[page] = s.menu.top[page];
+        }
+    }
+    show(s);
+    true
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -132,6 +283,9 @@ pub fn input(held: u32, anything: bool) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow = false;
+            s.menu.hover_tab = None;
+            s.menu.hover_row = None;
+            s.menu.mods = larp_core::mods::discover();
             show(s);
         }
         return true;
@@ -171,16 +325,39 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.hover_tab = None;
+    s.menu.hover_row = None;
     s.menu.swallow = true;
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    s.menu.note = None;
+    if page == MODS_TAB {
+        let len = s.menu.mods.len();
+        if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = (page + TAB_COUNT - 1) % TAB_COUNT;
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % TAB_COUNT;
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        } else if len > 0 {
+            let at = s.menu.cursor[page].min(len - 1);
+            if act & UP != 0 {
+                s.menu.cursor[page] = (at + len - 1) % len;
+            } else if act & DOWN != 0 {
+                s.menu.cursor[page] = (at + 1) % len;
+            }
+        }
+        let next_page = s.menu.page;
+        clamp_scroll(s, next_page);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT | VALUE_PREV) != 0 {
@@ -215,9 +392,15 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + TAB_COUNT - 1) % TAB_COUNT;
+        if s.menu.page == MODS_TAB {
+            s.menu.mods = larp_core::mods::discover();
+        }
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % TAB_COUNT;
+        if s.menu.page == MODS_TAB {
+            s.menu.mods = larp_core::mods::discover();
+        }
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -229,15 +412,8 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
-    }
+    let next_page = s.menu.page;
+    clamp_scroll(s, next_page);
 }
 
 /// The hint row's text: the keyboard's, an Xbox pad's or a PlayStation
@@ -349,14 +525,11 @@ fn toggle_state(opt: &super::Opt, pick_val: Pick) -> Option<bool> {
 /// The redesigned two-column frosted-glass F10 menu, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-
     let tab_specs = [
         (larp_core::i18n::text("menu.page.picture"), "Display, upscaler & FG", MenuIcon::Picture),
         (larp_core::i18n::text("menu.page.untested"), "Engine & experimental", MenuIcon::Untested),
         (larp_core::i18n::text("menu.page.discord"), "Rich Presence profile", MenuIcon::Discord),
+        ("Mods", "Load order & status", MenuIcon::Mods),
     ];
     let tabs: Vec<MenuTab> = tab_specs
         .iter()
@@ -370,6 +543,101 @@ fn show(s: &State) {
         .collect();
 
     let page_title = tab_specs[page].0.to_owned();
+    let hints = if s.menu.pad {
+        larp_core::i18n::text(hints_key(true, s.menu.playstation, s.menu.edit.is_some())).to_owned()
+    } else {
+        "Click / Scroll / Arrows   Left-Right tab   Enter change   Esc / F10 close".to_owned()
+    };
+
+    if page == MODS_TAB {
+        let total = s.menu.mods.len();
+        let top = s.menu.top[page].min(total.saturating_sub(VISIBLE));
+        let at = s.menu.cursor[page].min(total.saturating_sub(1));
+        let mut items = Vec::with_capacity(VISIBLE);
+        if total == 0 {
+            items.push(MenuItem {
+                label: "No mods installed in mods\\".to_owned(),
+                value: String::new(),
+                value_tone: Tone::Dim,
+                when: String::new(),
+                when_tone: Tone::Dim,
+                selected: true,
+                editing: false,
+                is_toggle: None,
+                read_only: true,
+            });
+        } else {
+            for slot in 0..VISIBLE {
+                let Some(m) = s.menu.mods.get(top + slot) else { break };
+                let (status_text, status_tone) = match &m.status {
+                    larp_core::mods::LoadStatus::Loaded => ("Enabled", Tone::Now),
+                    larp_core::mods::LoadStatus::Pending if m.enabled => ("Enabled", Tone::Now),
+                    larp_core::mods::LoadStatus::Disabled | larp_core::mods::LoadStatus::Pending => ("Disabled", Tone::Dim),
+                    larp_core::mods::LoadStatus::ManagedByHost(_) => ("Managed", Tone::Value),
+                    larp_core::mods::LoadStatus::Failed(_) => ("Failed", Tone::Later),
+                };
+                let sub = if !m.conflicts.is_empty() {
+                    format!("{} conflict(s)", m.conflicts.len())
+                } else {
+                    m.folder_label.clone()
+                };
+                let sub_tone = if !m.conflicts.is_empty() { Tone::Later } else { Tone::Dim };
+                items.push(MenuItem {
+                    label: format!("#{}   {}", m.priority, m.file_name),
+                    value: status_text.to_owned(),
+                    value_tone: status_tone,
+                    when: sub,
+                    when_tone: sub_tone,
+                    selected: top + slot == at,
+                    editing: false,
+                    is_toggle: None,
+                    read_only: true,
+                });
+            }
+        }
+        let (about, effect, effect_tone, note) = if let Some(m) = s.menu.mods.get(at) {
+            let about = format!("{}  —  {}", m.display_name, m.path.display());
+            let (eff, tone) = match &m.status {
+                larp_core::mods::LoadStatus::Loaded => ("Loaded at startup in priority order.".to_owned(), Tone::Now),
+                larp_core::mods::LoadStatus::Disabled => ("Disabled in mods.ini (toggle in Aetos Launcher).".to_owned(), Tone::Dim),
+                larp_core::mods::LoadStatus::ManagedByHost(h) => (format!("Managed by {h} (loads .asi files beside it)."), Tone::Value),
+                larp_core::mods::LoadStatus::Failed(code) => (format!("LoadLibraryW failed with Windows error {code}."), Tone::Later),
+                larp_core::mods::LoadStatus::Pending => ("Configured in mods.ini (applies at startup).".to_owned(), Tone::Value),
+            };
+            let note = m.conflicts.first().cloned().unwrap_or_default();
+            (about, eff, tone, note)
+        } else {
+            (
+                "Drop .dll or .asi mods (such as Meritline Achievements.dll) into the mods\\ folder.".to_owned(),
+                "Configure load order, enable/disable, and conflicts in the Aetos Launcher.".to_owned(),
+                Tone::Dim,
+                String::new(),
+            )
+        };
+        overlay::show_menu(MenuView {
+            brand: "AETOS".to_owned(),
+            version: overlay::version().to_owned(),
+            tabs,
+            page_title,
+            page_about: format!("{total} installed (priority order)"),
+            items,
+            scroll_top: top,
+            scroll_visible: VISIBLE,
+            scroll_total: total,
+            about,
+            effect,
+            effect_tone,
+            note,
+            hints,
+            hover_tab: s.menu.hover_tab,
+            hover_row: s.menu.hover_row,
+        });
+        return;
+    }
+
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
     let page_about = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
@@ -423,6 +691,7 @@ fn show(s: &State) {
             selected,
             editing,
             is_toggle,
+            read_only: false,
         });
     }
 
@@ -456,7 +725,6 @@ fn show(s: &State) {
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         note = larp_core::i18n::text("menu.status.no_hooks").to_owned();
     }
-    let hints = larp_core::i18n::text(hints_key(s.menu.pad, s.menu.playstation, s.menu.edit.is_some())).to_owned();
 
     overlay::show_menu(MenuView {
         brand: "AETOS".to_owned(),
@@ -464,7 +732,6 @@ fn show(s: &State) {
         tabs,
         page_title,
         page_about,
-        counter: format!("{} / {}", at + 1, list.len()),
         items,
         scroll_top: top,
         scroll_visible: VISIBLE,
@@ -474,6 +741,8 @@ fn show(s: &State) {
         effect_tone,
         note,
         hints,
+        hover_tab: s.menu.hover_tab,
+        hover_row: s.menu.hover_row,
     });
 }
 

@@ -31,6 +31,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Delay-load winmm.dll so a proxy beside larp.exe loads in mods::load_all
+        // while LARP_HOST_NAME is active (`larpcity/larp`).
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);

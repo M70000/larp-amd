@@ -32,7 +32,7 @@ use larp_game::settings::{
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, FROM_PAD, FROM_PLAYSTATION, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, SCREENSHOT, TOGGLE, UP,
-    VALUE_NEXT, VALUE_PREV, input, is_open,
+    VALUE_NEXT, VALUE_PREV, input, is_open, mouse_button, mouse_move, mouse_wheel,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the

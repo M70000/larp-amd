@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/aetos-logo.png" alt="Aetos" width="76">
+</p>
+
 # Aetos
 
 Independent Windows compatibility layer build derived from [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (`amd-4.6.1`), with frame-pacing and CPU overhead fixes ported from [larpcity/larp](https://github.com/larpcity/larp) and a redesigned D3D12 overlay.
@@ -26,9 +30,14 @@ Other AMD, NVIDIA, or Intel configurations are untested. Defaults, release compi
   - Separated foreground (4 dedicated workers) and background (1 worker) pipeline compilation threads; raised `DRAWN_CAP` to 12,000 (`LARP_DRAWN_CAP` override) and `DRAWN_AGE` to 20.
   - Sliced descriptor staging sweeps across frames, raised the resource reaper budget to 256 MiB, and removed per-draw COM/clone overhead in `draw.rs` and `host.rs`.
   - Merged 8-row macro-tile texture detile/tile fast path while preserving 3D thick mip chains.
-- **D3D12 Glassmorphism overlays (F9 / F10)**
-  - Hardware-accelerated frosted-glass backdrop blur behind the F9 telemetry overlay, F10 settings menu, and top status banners.
-  - Rounded SDF card geometry, iridescent edge highlight, soft drop shadow, and sharp 1:1 RGBA text compositing across native present, XeSS FG, and FSR FG paths (opt-out: `AETOS_OVERLAY_GLASS=0`).
+- **D3D12 Glassmorphism overlays & launcher**
+  - Hardware-accelerated monochrome frosted-glass backdrop blur behind the F9 telemetry HUD, F10 settings menu, and F12 screenshot toast (opt-out: `AETOS_OVERLAY_GLASS=0`).
+  - Sidebar-tabbed F10 overlay with 2x supersampled ClearType typography, full mouse support (click tabs, toggles, dropdowns, and wheel scrolling), and a live read-only **Mods** tab.
+  - Matching WPF Acrylic Glassmorphism launcher ([tools/launcher.ps1](tools/launcher.ps1)) with a **Mods** tab for priority ordering, enable/disable toggles, and conflict detection.
+- **Mod support (`mods\` + `mods.ini`)**
+  - Ported `larpcity/larp` native `.dll`/`.asi` loader improvements: `ViceHook.dll` `.asi` delegation, `LARP_HOST_NAME` main-module spoofing while loading mods, and delay-loaded `winmm.dll` proxy support.
+  - Priority load ordering and per-mod enable/disable persisted in `mods.ini`, compatible with native DLL plugins such as [Meritline](https://github.com/iamdopamine/Meritline) (`Achievements.dll`).
+  - Conflict checks across `<root>\mods`, `bin\mods`, and `%LOCALAPPDATA%\larp\mods` (duplicate filenames, same-stem collisions, 32-bit x86 binaries, host delegation warnings, and overlapping subfolder files).
 - **Quality of life**
   - Discord Rich Presence over local IPC (`[discord]` in `settings.ini` and live F10 page), including live status (`Compiling shaders`, `Loading`, `In menus`, `Away`).
   - `F12` (or `View + Y` on controller) saves full-resolution PNG screenshots without overlays to `screenshots\`.

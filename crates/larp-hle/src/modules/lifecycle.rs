@@ -243,6 +243,85 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // Full mouse support (cursor visibility, hover, clicks, scroll wheel) while the F10 menu is open.
+    {
+        static CURSOR_BOOST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        let menu_open = crate::settings::is_open();
+        if menu_open {
+            // Release cursor clip and ensure the arrow cursor is visible on the UI thread.
+            if CURSOR_BOOST.load(Ordering::Relaxed) == 0 {
+                // SAFETY: plain Win32 cursor clip release & visibility count adjustment on window thread.
+                unsafe {
+                    wm::ClipCursor(std::ptr::null());
+                    let mut bumps = 0i32;
+                    while wm::ShowCursor(1) < 0 && bumps < 16 {
+                        bumps += 1;
+                    }
+                    CURSOR_BOOST.store(bumps.max(1), Ordering::Relaxed);
+                }
+            }
+            const WM_SETCURSOR: u32 = 0x0020;
+            const WM_MOUSEMOVE: u32 = 0x0200;
+            const WM_LBUTTONDOWN: u32 = 0x0201;
+            const WM_LBUTTONUP: u32 = 0x0202;
+            const WM_RBUTTONDOWN: u32 = 0x0204;
+            const WM_RBUTTONUP: u32 = 0x0205;
+            const WM_MOUSEWHEEL: u32 = 0x020A;
+            match message {
+                WM_SETCURSOR => {
+                    // SAFETY: standard system arrow cursor.
+                    unsafe {
+                        let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+                        if !arrow.is_null() {
+                            wm::SetCursor(arrow);
+                        }
+                    }
+                    return 1;
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    // SAFETY: valid hwnd and stack RECT.
+                    unsafe { wm::GetClientRect(hwnd, &mut rc) };
+                    let cw = (rc.right - rc.left).max(0) as u32;
+                    let ch = (rc.bottom - rc.top).max(0) as u32;
+                    let x = (lparam & 0xFFFF) as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    match message {
+                        WM_MOUSEMOVE => {
+                            crate::settings::mouse_move(x, y, cw, ch);
+                        }
+                        WM_LBUTTONDOWN => {
+                            crate::settings::mouse_button(x, y, cw, ch, false);
+                        }
+                        WM_RBUTTONDOWN => {
+                            crate::settings::mouse_button(x, y, cw, ch, true);
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    return 0;
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+                    crate::settings::mouse_wheel(delta);
+                    return 0;
+                }
+                _ => {}
+            }
+        } else {
+            let bumps = CURSOR_BOOST.swap(0, Ordering::Relaxed);
+            if bumps > 0 {
+                // SAFETY: restore exact ShowCursor count when F10 closes.
+                unsafe {
+                    for _ in 0..bumps {
+                        wm::ShowCursor(0);
+                    }
+                }
+            }
+        }
+    }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
     if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {

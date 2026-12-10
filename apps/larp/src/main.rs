@@ -12,6 +12,7 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod host_name;
 mod inspect;
 mod mips;
 mod mods;
@@ -216,10 +217,10 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            if execute {
+            let host = execute.then(host_name::apply);
+            if let Some(host) = host {
                 advisor::check();
-                mods::load_mfg();
-                mods::load_mods();
+                mods::load_all(host);
             }
             run::run(
                 &exe,
