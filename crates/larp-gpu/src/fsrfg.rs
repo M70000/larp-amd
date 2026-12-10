@@ -566,7 +566,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     if let Some(panels) = interface.as_deref().and_then(|ui| ui.panels.as_ref()) {
         to(output, last, D3D12_RESOURCE_STATE_COPY_DEST);
         last = D3D12_RESOURCE_STATE_COPY_DEST;
-        panels.record(list, output);
+        panels.record(host, list, output);
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
