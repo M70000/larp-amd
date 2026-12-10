@@ -706,7 +706,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "discord_buttons",
         page: Page::Discord,
         label: "GitHub button",
-        about: "A \"larp-amd on GitHub\" button under the presence, for others who see it (Discord does not show your own buttons to you).",
+        about: "An \"Aetos on GitHub\" button under the presence, for others who see it (Discord does not show your own buttons to you).",
         target: Target::DiscordButtons,
         choices: SWITCH,
         when: When::Now,

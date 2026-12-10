@@ -88,8 +88,8 @@ impl Default for Config {
 pub const DEFAULT_IMAGE: &str = "logo";
 /// The button under the presence (Discord: label 1 to 32 characters, an
 /// http(s) URL up to 512).
-pub const BUTTON_LABEL: &str = "larp-amd on GitHub";
-pub const BUTTON_URL: &str = "https://github.com/iceboerg00/larp-amd";
+pub const BUTTON_LABEL: &str = "Aetos on GitHub";
+pub const BUTTON_URL: &str = "https://github.com/M70000/larp-amd";
 /// The text of the story-mode line.
 pub const STORY_MODE: &str = "Story Mode";
 
@@ -302,7 +302,7 @@ mod tests {
     fn the_github_button_shows_unless_turned_off() {
         let mut c = Config::default();
         let a = activity(&c, &Info::default(), 0).unwrap();
-        assert!(a.contains(r#""buttons":[{"label":"larp-amd on GitHub","url":"https://github.com/iceboerg00/larp-amd"}]"#), "{a}");
+        assert!(a.contains(r#""buttons":[{"label":"Aetos on GitHub","url":"https://github.com/M70000/larp-amd"}]"#), "{a}");
         assert!(BUTTON_LABEL.chars().count() <= 32);
         c.buttons = false;
         assert!(!activity(&c, &Info::default(), 0).unwrap().contains("buttons"));
@@ -351,7 +351,7 @@ mod tests {
             a,
             "{\"details\":\"Vice Beach\",\"state\":\"Story Mode\",\"timestamps\":{\"start\":1700000000},\
              \"assets\":{\"large_image\":\"logo\",\"large_text\":\"Story Mode \u{2022} Lucia\"},\
-             \"buttons\":[{\"label\":\"larp-amd on GitHub\",\"url\":\"https://github.com/iceboerg00/larp-amd\"}],\"instance\":false}"
+             \"buttons\":[{\"label\":\"Aetos on GitHub\",\"url\":\"https://github.com/M70000/larp-amd\"}],\"instance\":false}"
         );
     }
 

@@ -32,9 +32,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
-    version = option_env!("LARP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    about = "Run an Xbox Series title natively on Windows"
+    name = "Aetos",
+    version = option_env!("LARP_VERSION").unwrap_or("aetos-1.0"),
+    about = "Aetos — Xbox Series compatibility layer for Windows (tuned for Ryzen 7 5700X / RX 6800 XT)"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).

@@ -36,7 +36,9 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let on = std::env::var("AETOS_PERF_OVERLAY")
+        .or_else(|_| std::env::var("LARP_PERF_OVERLAY"))
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0"));
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -540,6 +542,12 @@ mod sampler {
             // card with how busy it was in the frame line's last second and
             // its own memory in use; and the time since the start.
             let mut rows = Vec::new();
+            let build_ver = option_env!("LARP_VERSION").unwrap_or("aetos-1.0");
+            let ver_fit = fit(build_ver, COLUMNS.saturating_sub(8) as usize);
+            rows.push(Row {
+                band: Band::Title,
+                spans: vec![span(0, "AETOS", Tone::Heading), right(ver_fit, Tone::Value)],
+            });
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
@@ -555,13 +563,6 @@ mod sampler {
                 ];
                 rows.push(device(name, figures.into_iter().flatten().collect::<Vec<_>>().join("  ")));
             }
-            // The build the panel is drawn by, embedded by `build.rs`: a bug
-            // report can name the version the player saw (issue #427).
-            rows.push(line(
-                larp_core::i18n::text("perf.version"),
-                option_env!("LARP_VERSION").unwrap_or("source"),
-                Tone::Dim,
-            ));
             if let Some(session) = session() {
                 rows.push(line(larp_core::i18n::text("perf.session"), session, Tone::Value));
             }

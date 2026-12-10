@@ -412,7 +412,11 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![
+        span(1, "AETOS", Tone::Value),
+        span(7, "/", Tone::Dim),
+        span(9, larp_core::i18n::text("menu.title"), Tone::Heading),
+    ];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::text("menu.page.untested"),

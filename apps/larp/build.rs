@@ -38,15 +38,23 @@ fn main() {
     // zip); and nothing, read as "source", otherwise. A rebuild picks up a
     // new tag: cargo watches .git/HEAD, not the tags.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=AETOS_VERSION");
     println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
-    let version = std::env::var("LARP_RELEASE_VERSION")
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    if let Ok(head) = std::fs::read_to_string(repo_root.join(".git/HEAD"))
+        && let Some(r) = head.trim().strip_prefix("ref: ")
+    {
+        println!("cargo:rerun-if-changed=../../.git/{r}");
+    }
+    let version = std::env::var("AETOS_VERSION")
+        .or_else(|_| std::env::var("LARP_RELEASE_VERSION"))
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .or_else(|| {
             let out = std::process::Command::new("git")
                 .args(["describe", "--tags", "--always", "--dirty"])
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+                .current_dir(&repo_root)
                 .output()
                 .ok()?;
             (out.status.success())

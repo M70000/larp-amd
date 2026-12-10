@@ -32,8 +32,15 @@ fn main() {
     // have no git (a release zip); and nothing, read as "source", otherwise.
     // A rebuild picks up a new tag: cargo watches .git/HEAD, not the tags.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=AETOS_VERSION");
     println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
-    let version = std::env::var("LARP_RELEASE_VERSION")
+    if let Ok(head) = std::fs::read_to_string(root.join("../../.git/HEAD"))
+        && let Some(r) = head.trim().strip_prefix("ref: ")
+    {
+        println!("cargo:rerun-if-changed=../../.git/{r}");
+    }
+    let version = std::env::var("AETOS_VERSION")
+        .or_else(|_| std::env::var("LARP_RELEASE_VERSION"))
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
