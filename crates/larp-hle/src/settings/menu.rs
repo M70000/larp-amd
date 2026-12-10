@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, MenuHit, MenuIcon, MenuItem, MenuTab, MenuView, Tone};
+use larp_gpu::overlay::{self, MENU_DD_MAX_VISIBLE, MenuDropdown, MenuHit, MenuIcon, MenuItem, MenuTab, MenuView, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
 
@@ -58,9 +58,11 @@ pub(super) struct Menu {
     /// Per tab: the option/mod the cursor is on and the first one shown.
     cursor: [usize; TAB_COUNT],
     top: [usize; TAB_COUNT],
-    /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
+    /// While a value is being chosen (expanded dropdown): its highlighted index
+    /// in the option's picks (0 = default, 1.. = choices).
     edit: Option<usize>,
+    /// Scroll offset inside the expanded dropdown popover.
+    edit_scroll: usize,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -120,6 +122,21 @@ fn clamp_scroll(s: &mut State, page: usize) {
     }
 }
 
+fn clamp_dropdown_scroll(s: &mut State, total: usize) {
+    let Some(e) = s.menu.edit else {
+        s.menu.edit_scroll = 0;
+        return;
+    };
+    let vis = total.min(MENU_DD_MAX_VISIBLE);
+    let max_top = total.saturating_sub(vis);
+    if e < s.menu.edit_scroll {
+        s.menu.edit_scroll = e;
+    } else if vis > 0 && e >= s.menu.edit_scroll + vis {
+        s.menu.edit_scroll = e + 1 - vis;
+    }
+    s.menu.edit_scroll = s.menu.edit_scroll.min(max_top);
+}
+
 /// Handles mouse hover inside the F10 menu window. Returns true if consumed.
 pub fn mouse_move(client_x: i32, client_y: i32, client_w: u32, client_h: u32) -> bool {
     let mut guard = state();
@@ -127,16 +144,40 @@ pub fn mouse_move(client_x: i32, client_y: i32, client_w: u32, client_h: u32) ->
     if !s.menu.open {
         return false;
     }
-    let visible = page_len(s, s.menu.page).saturating_sub(s.menu.top[s.menu.page]).min(VISIBLE);
-    let (ht, hr) = match overlay::menu_hit(client_x, client_y, client_w, client_h, TAB_COUNT, visible) {
-        MenuHit::Tab(i) => (Some(i), None),
-        MenuHit::Row { slot, .. } => (None, Some(slot)),
-        MenuHit::Inside | MenuHit::Outside => (None, None),
-    };
-    if ht != s.menu.hover_tab || hr != s.menu.hover_row {
-        s.menu.hover_tab = ht;
-        s.menu.hover_row = hr;
-        show(s);
+    let page = s.menu.page;
+    let visible = page_len(s, page).saturating_sub(s.menu.top[page]).min(VISIBLE);
+    match overlay::menu_hit(client_x, client_y, client_w, client_h, TAB_COUNT, visible) {
+        MenuHit::DropdownItem(slot) => {
+            if let Some(cur_e) = s.menu.edit {
+                let target = s.menu.edit_scroll + slot;
+                if target != cur_e {
+                    s.menu.edit = Some(target);
+                    show(s);
+                }
+            }
+        }
+        MenuHit::DropdownOutside => {}
+        MenuHit::Tab(i) => {
+            if s.menu.hover_tab != Some(i) || s.menu.hover_row.is_some() {
+                s.menu.hover_tab = Some(i);
+                s.menu.hover_row = None;
+                show(s);
+            }
+        }
+        MenuHit::Row { slot, .. } => {
+            if s.menu.hover_tab.is_some() || s.menu.hover_row != Some(slot) {
+                s.menu.hover_tab = None;
+                s.menu.hover_row = Some(slot);
+                show(s);
+            }
+        }
+        MenuHit::Inside | MenuHit::Outside => {
+            if s.menu.hover_tab.is_some() || s.menu.hover_row.is_some() {
+                s.menu.hover_tab = None;
+                s.menu.hover_row = None;
+                show(s);
+            }
+        }
     }
     true
 }
@@ -151,10 +192,39 @@ pub fn mouse_button(client_x: i32, client_y: i32, client_w: u32, client_h: u32, 
     let page = s.menu.page;
     let visible = page_len(s, page).saturating_sub(s.menu.top[page]).min(VISIBLE);
     match overlay::menu_hit(client_x, client_y, client_w, client_h, TAB_COUNT, visible) {
+        MenuHit::DropdownItem(slot) => {
+            if right {
+                s.menu.edit = None;
+                s.menu.edit_scroll = 0;
+                show(s);
+                return true;
+            }
+            if s.menu.edit.is_some() && page != MODS_TAB {
+                let list = on_page(s, page);
+                let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+                if let Some(&o) = list.get(at) {
+                    let chosen = s.menu.edit_scroll + slot;
+                    let total = s.opts[o].def.choices.len() + 1;
+                    if chosen < total {
+                        s.menu.edit = None;
+                        s.menu.edit_scroll = 0;
+                        change(s, o, pick(chosen));
+                        show(s);
+                    }
+                }
+            }
+        }
+        MenuHit::DropdownOutside => {
+            // Clicking anywhere outside an open dropdown closes it cleanly.
+            s.menu.edit = None;
+            s.menu.edit_scroll = 0;
+            show(s);
+        }
         MenuHit::Tab(tab_idx) => {
             if !right && tab_idx < TAB_COUNT {
                 s.menu.page = tab_idx;
                 s.menu.edit = None;
+                s.menu.edit_scroll = 0;
                 s.menu.note = None;
                 s.menu.hover_row = None;
                 if tab_idx == MODS_TAB {
@@ -164,7 +234,7 @@ pub fn mouse_button(client_x: i32, client_y: i32, client_w: u32, client_h: u32, 
                 show(s);
             }
         }
-        MenuHit::Row { slot, on_control, control_left } => {
+        MenuHit::Row { slot, on_control, .. } => {
             let target_idx = s.menu.top[page] + slot;
             let len = page_len(s, page);
             if target_idx >= len {
@@ -172,37 +242,50 @@ pub fn mouse_button(client_x: i32, client_y: i32, client_w: u32, client_h: u32, 
             }
             let was_selected = s.menu.cursor[page] == target_idx;
             s.menu.cursor[page] = target_idx;
-            s.menu.edit = None;
             s.menu.note = None;
-            if page != MODS_TAB && (on_control || was_selected || right) {
+            if page != MODS_TAB && !right && (on_control || was_selected) {
                 let list = on_page(s, page);
                 if let Some(&o) = list.get(target_idx) {
                     if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                        s.menu.edit = None;
+                        s.menu.edit_scroll = 0;
                         s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
                     } else if let Some(cur_on) = toggle_state(&s.opts[o], s.opts[o].wanted) {
-                        // Flip boolean switch immediately on click.
+                        // Flip boolean switch immediately on 1 click.
+                        s.menu.edit = None;
+                        s.menu.edit_scroll = 0;
                         let target_text = if cur_on { "off" } else { "on" };
                         if let Some(ci) = s.opts[o].def.choices.iter().position(|c| c.text == target_text) {
                             change(s, o, Some(ci));
                         }
                     } else {
-                        // Cycle dropdown/combobox: right-click or left side steps backwards, left-click steps forward.
-                        let n = s.opts[o].def.choices.len() + 1;
-                        let act = if right || control_left { VALUE_PREV } else { VALUE_NEXT };
-                        let to = stepped(index(s.opts[o].wanted), n, act);
-                        change(s, o, pick(to));
+                        // Expand the floating combobox dropdown showing all choices!
+                        let cur = index(s.opts[o].wanted);
+                        let total = s.opts[o].def.choices.len() + 1;
+                        s.menu.edit = Some(cur);
+                        s.menu.edit_scroll = cur.saturating_sub(MENU_DD_MAX_VISIBLE / 2);
+                        clamp_dropdown_scroll(s, total);
                     }
                 }
+            } else {
+                s.menu.edit = None;
+                s.menu.edit_scroll = 0;
             }
             clamp_scroll(s, page);
             show(s);
         }
-        MenuHit::Inside | MenuHit::Outside => {}
+        MenuHit::Inside | MenuHit::Outside => {
+            if s.menu.edit.is_some() {
+                s.menu.edit = None;
+                s.menu.edit_scroll = 0;
+                show(s);
+            }
+        }
     }
     true
 }
 
-/// Handles mouse wheel scrolling inside the F10 menu (`delta > 0` scrolls up).
+/// Handles mouse wheel scrolling inside the F10 menu (scrolls open dropdown if active, else main list).
 pub fn mouse_wheel(delta: i16) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return false };
@@ -210,11 +293,27 @@ pub fn mouse_wheel(delta: i16) -> bool {
         return s.menu.open;
     }
     let page = s.menu.page;
+    let steps = ((i32::from(delta).abs() + 60) / 120).clamp(1, 3) as usize;
+    if s.menu.edit.is_some() && page != MODS_TAB {
+        let list = on_page(s, page);
+        let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+        if let Some(&o) = list.get(at) {
+            let total = s.opts[o].def.choices.len() + 1;
+            let vis = total.min(MENU_DD_MAX_VISIBLE);
+            let max_top = total.saturating_sub(vis);
+            if delta > 0 {
+                s.menu.edit_scroll = s.menu.edit_scroll.saturating_sub(steps);
+            } else {
+                s.menu.edit_scroll = (s.menu.edit_scroll + steps).min(max_top);
+            }
+            show(s);
+        }
+        return true;
+    }
     let len = page_len(s, page);
     if len == 0 {
         return true;
     }
-    let steps = ((i32::from(delta).abs() + 60) / 120).clamp(1, 3) as usize;
     let max_top = len.saturating_sub(VISIBLE);
     if delta > 0 {
         s.menu.top[page] = s.menu.top[page].saturating_sub(steps);
@@ -362,15 +461,20 @@ fn act_on(s: &mut State, act: u32) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT | VALUE_PREV) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
+            clamp_dropdown_scroll(s, n);
         } else if act & (DOWN | RIGHT | VALUE_NEXT) != 0 {
             s.menu.edit = Some((e + 1) % n);
+            clamp_dropdown_scroll(s, n);
         } else if act & RESET != 0 {
             s.menu.edit = Some(0);
+            clamp_dropdown_scroll(s, n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
+            s.menu.edit_scroll = 0;
             change(s, o, pick(e));
         } else if act & BACK != 0 {
             s.menu.edit = None;
+            s.menu.edit_scroll = 0;
         }
         return;
     }
@@ -406,7 +510,13 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => {
+                let cur = index(s.opts[o].wanted);
+                let total = s.opts[o].def.choices.len() + 1;
+                s.menu.edit = Some(cur);
+                s.menu.edit_scroll = cur.saturating_sub(MENU_DD_MAX_VISIBLE / 2);
+                clamp_dropdown_scroll(s, total);
+            }
         }
     } else if act & BACK != 0 {
         close(s);
@@ -631,6 +741,7 @@ fn show(s: &State) {
             hints,
             hover_tab: s.menu.hover_tab,
             hover_row: s.menu.hover_row,
+            dropdown: None,
         });
         return;
     }
@@ -664,7 +775,7 @@ fn show(s: &State) {
             (None, Some(e)) => {
                 let (w, t) = when_text(opt.when(s.live));
                 (
-                    format!("< {} >", opt.display_text(pick(e))),
+                    opt.display_text(pick(e)),
                     Tone::Heading,
                     w.to_owned(),
                     t,
@@ -726,6 +837,29 @@ fn show(s: &State) {
         note = larp_core::i18n::text("menu.status.no_hooks").to_owned();
     }
 
+    let dropdown = s.menu.edit.and_then(|highlighted| {
+        let opt = selected?;
+        let row_slot = at.checked_sub(top)?;
+        if row_slot >= VISIBLE {
+            return None;
+        }
+        let mut options = Vec::with_capacity(opt.def.choices.len() + 1);
+        options.push(opt.display_text(None));
+        for ci in 0..opt.def.choices.len() {
+            options.push(opt.display_text(Some(ci)));
+        }
+        let total_opts = options.len();
+        let vis = total_opts.min(MENU_DD_MAX_VISIBLE);
+        let scroll_top = s.menu.edit_scroll.min(total_opts.saturating_sub(vis));
+        Some(MenuDropdown {
+            row_slot,
+            options,
+            current: index(opt.wanted),
+            highlighted: highlighted.min(total_opts.saturating_sub(1)),
+            scroll_top,
+        })
+    });
+
     overlay::show_menu(MenuView {
         brand: "AETOS".to_owned(),
         version: overlay::version().to_owned(),
@@ -743,6 +877,7 @@ fn show(s: &State) {
         hints,
         hover_tab: s.menu.hover_tab,
         hover_row: s.menu.hover_row,
+        dropdown,
     });
 }
 

@@ -109,6 +109,21 @@ pub struct MenuItem {
     pub read_only: bool,
 }
 
+/// Expanded floating combobox/dropdown popover inside the F10 menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuDropdown {
+    /// Visible row slot (0..11) that owns this dropdown.
+    pub row_slot: usize,
+    /// All option labels (`0 = default`, `1.. = choices`).
+    pub options: Vec<String>,
+    /// Currently applied option index.
+    pub current: usize,
+    /// Currently hovered or keyboard-highlighted option index.
+    pub highlighted: usize,
+    /// Top scroll index inside the popover when `options.len() > MENU_DD_MAX_VISIBLE`.
+    pub scroll_top: usize,
+}
+
 /// Structured state for the redesigned two-column sidebar F10 settings menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuView {
@@ -128,6 +143,7 @@ pub struct MenuView {
     pub hints: String,
     pub hover_tab: Option<usize>,
     pub hover_row: Option<usize>,
+    pub dropdown: Option<MenuDropdown>,
 }
 
 /// Result of hit-testing a Windows client coordinate against the F10 menu layout.
@@ -137,6 +153,17 @@ pub enum MenuHit {
     Inside,
     Tab(usize),
     Row { slot: usize, on_control: bool, control_left: bool },
+    DropdownItem(usize),
+    DropdownOutside,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DropdownBounds {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    visible: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +171,7 @@ struct MenuBounds {
     offset: [u32; 2],
     back: [u32; 2],
     scale: f32,
+    dropdown: Option<DropdownBounds>,
 }
 
 static MENU_BOUNDS: Mutex<Option<MenuBounds>> = Mutex::new(None);
@@ -610,6 +638,24 @@ const MENU_LIST_PAD_Y: f32 = 10.0;
 const MENU_ROW_H: f32 = 34.0;
 const MENU_CTRL_OFF_X: f32 = 298.0;
 const MENU_CTRL_W: f32 = 204.0;
+pub const MENU_DD_MAX_VISIBLE: usize = 8;
+const MENU_DD_ITEM_H: f32 = 28.0;
+const MENU_DD_PAD_Y: f32 = 6.0;
+
+fn dropdown_bounds(dd: &MenuDropdown) -> DropdownBounds {
+    let vis = dd.options.len().clamp(1, MENU_DD_MAX_VISIBLE);
+    let x = MENU_MAIN_X + MENU_LIST_PAD_X + MENU_CTRL_OFF_X - 4.0;
+    let w = MENU_CTRL_W + 8.0;
+    let h = vis as f32 * MENU_DD_ITEM_H + MENU_DD_PAD_Y * 2.0;
+    let row_y = MENU_CARD_Y + MENU_LIST_PAD_Y + dd.row_slot as f32 * MENU_ROW_H;
+    let below_y = row_y + MENU_ROW_H - 1.0;
+    let y = if below_y + h <= MENU_BASE_H - 10.0 {
+        below_y
+    } else {
+        (row_y - h + 1.0).max(14.0)
+    };
+    DropdownBounds { x, y, w, h, visible: vis }
+}
 
 /// Hit-tests a Windows client-area mouse coordinate against the active F10 menu.
 pub fn menu_hit(
@@ -635,6 +681,19 @@ pub fn menu_hit(
     let by = client_y as f32 * (b.back[1] as f32 / client_h as f32);
     let lx = (bx - b.offset[0] as f32) / b.scale;
     let ly = (by - b.offset[1] as f32) / b.scale;
+    if let Some(dd) = b.dropdown {
+        if lx >= dd.x && lx <= dd.x + dd.w && ly >= dd.y && ly <= dd.y + dd.h {
+            let rel_y = ly - (dd.y + MENU_DD_PAD_Y);
+            if rel_y >= 0.0 {
+                let slot = (rel_y / MENU_DD_ITEM_H) as usize;
+                if slot < dd.visible {
+                    return MenuHit::DropdownItem(slot);
+                }
+            }
+            return MenuHit::Inside;
+        }
+        return MenuHit::DropdownOutside;
+    }
     if !(0.0..=MENU_BASE_W).contains(&lx) || !(0.0..=MENU_BASE_H).contains(&ly) {
         return MenuHit::Outside;
     }
@@ -1028,11 +1087,14 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
                 0.95,
                 trad,
             );
-            // Tiny minimalist dropdown chevron on the right of the pill
-            if !item.editing {
-                let chx = (ctrl_x + ctrl_w - 13.0) * s;
-                let chy = (pill_y + pill_h * 0.5) * s;
-                let chc = [220, 226, 236, if item.selected { 175 } else { 100 }];
+            // Tiny minimalist dropdown chevron on the right of the pill (flips up when expanded)
+            let chx = (ctrl_x + ctrl_w - 13.0) * s;
+            let chy = (pill_y + pill_h * 0.5) * s;
+            let chc = [228, 234, 244, if item.editing || item.selected { 210 } else { 110 }];
+            if item.editing {
+                c.line(chx - 3.0 * s, chy + 1.5 * s, chx, chy - 1.8 * s, (1.25 * s).max(1.0), chc);
+                c.line(chx, chy - 1.8 * s, chx + 3.0 * s, chy + 1.5 * s, (1.25 * s).max(1.0), chc);
+            } else {
                 c.line(chx - 3.0 * s, chy - 1.5 * s, chx, chy + 1.8 * s, (1.2 * s).max(1.0), chc);
                 c.line(chx, chy + 1.8 * s, chx + 3.0 * s, chy - 1.5 * s, (1.2 * s).max(1.0), chc);
             }
@@ -1131,6 +1193,79 @@ fn raster_menu(view: &MenuView, s: f32) -> Picture {
         0.58,
         trad,
     );
+
+    // --- Expanded Floating Combobox / Dropdown Popover (drawn on top of all panels) ---
+    if let Some(dd) = &view.dropdown
+        && !dd.options.is_empty()
+    {
+        let db = dropdown_bounds(dd);
+        // Subtle elevated drop shadow behind the floating list
+        c.rounded_rect(
+            (db.x - 3.0) * s,
+            (db.y + 4.0) * s,
+            (db.w + 6.0) * s,
+            (db.h + 4.0) * s,
+            11.0 * s,
+            Some([0, 0, 0, 145]),
+            None,
+        );
+        // Rich dark obsidian frosted popup surface + crisp 1px monochrome glass border
+        c.rounded_rect(
+            db.x * s,
+            db.y * s,
+            db.w * s,
+            db.h * s,
+            9.0 * s,
+            Some([18, 20, 27, 246]),
+            Some([255, 255, 255, 62]),
+        );
+        let has_dd_scroll = dd.options.len() > db.visible;
+        let item_w = db.w - 10.0 - if has_dd_scroll { 8.0 } else { 0.0 };
+        for slot in 0..db.visible {
+            let opt_idx = dd.scroll_top + slot;
+            let Some(opt_text) = dd.options.get(opt_idx) else { break };
+            let iy = db.y + MENU_DD_PAD_Y + slot as f32 * MENU_DD_ITEM_H;
+            let is_hi = opt_idx == dd.highlighted;
+            let is_cur = opt_idx == dd.current;
+            if is_hi {
+                c.rounded_rect(
+                    (db.x + 5.0) * s,
+                    (iy + 1.0) * s,
+                    item_w * s,
+                    (MENU_DD_ITEM_H - 2.0) * s,
+                    6.0 * s,
+                    Some([255, 255, 255, 34]),
+                    Some([255, 255, 255, 58]),
+                );
+            }
+            c.draw_text(
+                opt_text,
+                pxi(db.x + 13.0),
+                pxi(iy + 5.5),
+                px(db.x + 5.0 + item_w - 18.0),
+                px(12.2).max(10),
+                if is_hi || is_cur { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
+                if is_hi || is_cur { [248, 250, 254] } else { [204, 210, 222] },
+                if is_hi { 0.99 } else if is_cur { 0.94 } else { 0.84 },
+                trad,
+            );
+            if is_cur {
+                c.circle((db.x + 5.0 + item_w - 10.0) * s, (iy + MENU_DD_ITEM_H * 0.5) * s, 2.6 * s, [246, 248, 252, 235]);
+            }
+        }
+        if has_dd_scroll {
+            let tx = db.x + db.w - 7.0;
+            let ty = db.y + 8.0;
+            let th = db.h - 16.0;
+            c.rounded_rect(tx * s, ty * s, 3.0 * s, th * s, 1.5 * s, Some([255, 255, 255, 22]), None);
+            let frac = (db.visible as f32 / dd.options.len() as f32).clamp(0.18, 1.0);
+            let thumb_h = (th * frac).max(16.0);
+            let max_top = dd.options.len().saturating_sub(db.visible).max(1) as f32;
+            let pos = (dd.scroll_top as f32 / max_top).clamp(0.0, 1.0);
+            let thumb_y = ty + (th - thumb_h) * pos;
+            c.rounded_rect(tx * s, thumb_y * s, 3.0 * s, thumb_h * s, 1.5 * s, Some([244, 246, 250, 140]), None);
+        }
+    }
 
     c.into_picture()
 }
@@ -2118,6 +2253,7 @@ mod copy {
         number: u64,
         inset: u32,
         scale: f32,
+        dropdown: Option<super::DropdownBounds>,
     }
 
     const CORNER_INSET: u32 = 18;
@@ -2263,12 +2399,14 @@ mod copy {
             number: 0,
             inset: 0,
             scale: 1.0,
+            dropdown: None,
         });
         if let Some((number, content)) = fetch_content(place, d.number) {
-            let (picture, scale_used, inset_px) = match content {
+            let (picture, scale_used, inset_px, dd_bounds) = match content {
                 Content::Menu(view) => {
                     let s = menu_scale(width, height)?;
-                    (raster_menu(&view, s), s, 0)
+                    let dd_b = view.dropdown.as_ref().map(super::dropdown_bounds);
+                    (raster_menu(&view, s), s, 0, dd_b)
                 }
                 Content::Toast(view) => {
                     let s = (height as f32 / 1080.0).clamp(0.85, 2.0);
@@ -2276,7 +2414,7 @@ mod copy {
                     if pic.width + 32 > width || pic.height + 32 > height {
                         return None;
                     }
-                    (pic, s, (20.0 * s).round() as u32)
+                    (pic, s, (20.0 * s).round() as u32, None)
                 }
                 Content::Grid(panel) => {
                     let look = match place {
@@ -2299,7 +2437,7 @@ mod copy {
                         }
                     };
                     let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-                    (raster_grid(&panel, look), look.scale, inset)
+                    (raster_grid(&panel, look), look.scale, inset, None)
                 }
             };
             let (upload_format, bpp) = if use_glass {
@@ -2332,6 +2470,7 @@ mod copy {
             d.number = number;
             d.inset = inset_px;
             d.scale = scale_used;
+            d.dropdown = dd_bounds;
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -2346,6 +2485,7 @@ mod copy {
                     offset: off,
                     back: [width, height],
                     scale: d.scale,
+                    dropdown: d.dropdown,
                 });
                 off
             }
@@ -2423,15 +2563,23 @@ mod tests {
             hints: "Up/Down move   Left/Right page   Enter change   Esc close   F10 hide".into(),
             hover_tab: None,
             hover_row: Some(1),
+            dropdown: Some(MenuDropdown {
+                row_slot: 1,
+                options: vec!["default".into(), "native".into(), "quality".into(), "balanced".into(), "performance".into()],
+                current: 3,
+                highlighted: 2,
+                scroll_top: 0,
+            }),
         };
         let pic = raster_menu(&menu, 1.0);
         assert_eq!((pic.width, pic.height), (940, 610));
 
-        // Verify mouse hit-testing on sidebar tabs and controls
+        // Verify mouse hit-testing on sidebar tabs, controls, and expanded dropdown
         *MENU_BOUNDS.lock().unwrap() = Some(MenuBounds {
             offset: [500, 200],
             back: [1920, 1080],
             scale: 1.0,
+            dropdown: None,
         });
         assert_eq!(menu_hit(500 + 80, 200 + 95, 1920, 1080, 4, 2), MenuHit::Tab(0));
         assert_eq!(menu_hit(500 + 80, 200 + 290, 1920, 1080, 4, 2), MenuHit::Tab(3));
@@ -2439,6 +2587,19 @@ mod tests {
             menu_hit(500 + 620, 200 + 82, 1920, 1080, 4, 2),
             MenuHit::Row { slot: 0, on_control: true, .. }
         ));
+        // Expanded dropdown hit-test
+        let dd_b = dropdown_bounds(menu.dropdown.as_ref().unwrap());
+        *MENU_BOUNDS.lock().unwrap() = Some(MenuBounds {
+            offset: [500, 200],
+            back: [1920, 1080],
+            scale: 1.0,
+            dropdown: Some(dd_b),
+        });
+        assert_eq!(
+            menu_hit(500 + dd_b.x as i32 + 40, 200 + dd_b.y as i32 + 12, 1920, 1080, 4, 2),
+            MenuHit::DropdownItem(0)
+        );
+        assert_eq!(menu_hit(500 + 80, 200 + 95, 1920, 1080, 4, 2), MenuHit::DropdownOutside);
         *MENU_BOUNDS.lock().unwrap() = None;
 
         let toast = ToastView {

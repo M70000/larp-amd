@@ -624,14 +624,16 @@ function Discover-Mods {
             <Setter Property="Background" Value="#12FFFFFF"/>
             <Setter Property="BorderBrush" Value="#26FFFFFF"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="10,6"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="FontSize" Value="12.5"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TextBox">
                         <Border CornerRadius="7" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
-                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="10,0">
+                            <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Margin="0"/>
                         </Border>
                     </ControlTemplate>
                 </Setter.Value>
@@ -774,8 +776,8 @@ function Discover-Mods {
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBox Name="TxtGameDir" IsReadOnly="True" Height="32"/>
-                                        <Button Name="BtnBrowse" Grid.Column="1" Style="{StaticResource GlassBtn}" Content="Browse..." Margin="8,0,0,0" Height="32"/>
+                                        <TextBox Name="TxtGameDir" IsReadOnly="True" Height="34"/>
+                                        <Button Name="BtnBrowse" Grid.Column="1" Style="{StaticResource GlassBtn}" Content="Browse..." Margin="8,0,0,0" Height="34"/>
                                     </Grid>
                                     <TextBlock Name="TxtGameDirState" FontSize="11.5" Margin="2,6,0,0"/>
                                 </StackPanel>
@@ -1111,7 +1113,7 @@ foreach ($k in $keyNamesMap.Keys) {
     $col2 = New-Object System.Windows.Controls.ColumnDefinition; $col2.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
     $g.ColumnDefinitions.Add($col1); $g.ColumnDefinitions.Add($col2)
     $l = New-Object System.Windows.Controls.TextBlock; $l.Text = $keyNamesMap[$k]; $l.VerticalAlignment = 'Center'; $l.FontSize = 11.5; $l.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#C8CFD9')
-    $tb = New-Object System.Windows.Controls.TextBox; $tb.Text = $cur; $tb.Height = 28; $tb.FontSize = 11.5; $tb.Padding = New-Object System.Windows.Thickness(8, 3, 8, 3)
+    $tb = New-Object System.Windows.Controls.TextBox; $tb.Text = $cur; $tb.Height = 30; $tb.FontSize = 11.5
     [System.Windows.Controls.Grid]::SetColumn($l, 0); [System.Windows.Controls.Grid]::SetColumn($tb, 1)
     [void]$g.Children.Add($l); [void]$g.Children.Add($tb)
     [void]$gridKeys.Children.Add($g)
