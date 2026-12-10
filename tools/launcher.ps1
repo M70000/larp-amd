@@ -4,7 +4,8 @@
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [switch]$NoStart,
-    [int]$Tab = 0
+    [int]$Tab = 0,
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,14 +18,11 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 # Hide console host & expose Win11 DWM Glassmorphism / Acrylic backdrop helpers.
 Add-Type -Namespace AetosLauncher -Name Native -MemberDefinition @'
-using System;
-using System.Runtime.InteropServices;
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hwnd, int nCmdShow);
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
-[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-public static void EnableGlass(IntPtr hwnd) {
+public static void EnableGlass(System.IntPtr hwnd) {
     int dark = 1;
     DwmSetWindowAttribute(hwnd, 20, ref dark, 4);      // DWMWA_USE_IMMERSIVE_DARK_MODE
     int corner = 2;
@@ -1537,5 +1535,8 @@ $win.FindName('BtnStart').Add_Click({
 Render-ModsUi -1
 if ($firstRun) { Set-Recommended } else { Sync-Picture 'start' }
 if ($Tab -ge 0 -and $Tab -lt $pages.Count) { Select-Tab $Tab }
+if ($SelfTest) {
+    $win.Add_ContentRendered({ Write-Host "LAUNCHER_RENDERED_OK"; $win.Close() })
+}
 
 [void]$win.ShowDialog()
