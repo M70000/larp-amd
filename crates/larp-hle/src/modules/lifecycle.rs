@@ -251,6 +251,20 @@ extern "system" fn window_proc(
     if !super::gameinput::mnk::enabled() && super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // Swallow F10 and F12 key messages before they reach the title's WndProc so
+    // the title's built-in F10 dev screenshot/notification cannot trigger when
+    // toggling the Aetos F10 menu (Aetos handles F10 menu & F12 screenshots via GameInput).
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const VK_F10: usize = 0x79;
+    const VK_F12: usize = 0x7B;
+    if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+        && matches!(wparam, VK_F10 | VK_F12)
+    {
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

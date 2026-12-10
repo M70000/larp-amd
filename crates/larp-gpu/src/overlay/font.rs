@@ -113,6 +113,7 @@ const OWN: [(char, &str); 4] = [
 ];
 
 /// Whether `c` past ASCII is one of the font's own glyphs ([`OWN`]).
+#[allow(dead_code)]
 pub(crate) fn own(c: char) -> bool {
     OWN.iter().any(|(o, _)| *o == c)
 }
@@ -145,6 +146,7 @@ fn rows(c: char) -> [u8; HEIGHT] {
 
 /// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
 /// `2 * WIDTH` pixels, true where set.
+#[allow(dead_code)]
 pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     let rows = rows(c);
     let at = |x: isize, y: isize| {
@@ -190,9 +192,61 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
+/// Text style for TrueType UI rendering (`Segoe UI Variable` / `Segoe UI` / `Consolas`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub(super) enum TextStyle {
+    UiRegular,
+    UiSemiBold,
+    MonoRegular,
+    MonoSemiBold,
+}
+
+/// Rasterised greyscale alpha mask of a full text string (with kerning & TrueType AA).
+#[derive(Debug, Clone)]
+pub(super) struct TextBitmap {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) alpha: Vec<u8>,
+}
+
+/// Measures a text string in pixels for `style` at `pixel_height`.
+pub(super) fn measure_text(text: &str, pixel_height: u32, style: TextStyle, traditional_cjk: bool) -> (u32, u32) {
+    #[cfg(windows)]
+    {
+        windows_gdi::measure_string(text, pixel_height, style, traditional_cjk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (style, traditional_cjk);
+        let w = (larp_core::i18n::display_width(text) as u32) * (pixel_height / 2).max(6);
+        (w, pixel_height)
+    }
+}
+
+/// Rasterises `text` into a cached greyscale coverage bitmap (`0..=255`) using
+/// anti-aliased TrueType fonts (`Segoe UI Variable` / `Segoe UI` / `Cascadia Mono` / `Consolas`).
+pub(super) fn rasterize_text(
+    text: &str,
+    pixel_height: u32,
+    style: TextStyle,
+    traditional_cjk: bool,
+) -> Option<TextBitmap> {
+    #[cfg(windows)]
+    {
+        windows_gdi::rasterize_string(text, pixel_height, style, traditional_cjk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, pixel_height, style, traditional_cjk);
+        None
+    }
+}
+
 /// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
 /// greyscale coverage mask (0..=255) using Windows GDI, cached per character
 /// and size. Returns `None` on non-Windows targets or if GDI setup fails.
+#[allow(dead_code)]
 pub(super) fn rasterize_unicode(
     c: char,
     width_px: u32,
@@ -215,6 +269,8 @@ mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
+
+    use super::{TextBitmap, TextStyle};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -285,6 +341,7 @@ mod windows_gdi {
     const TRANSPARENT: i32 = 1;
     const ANTIALIASED_QUALITY: u32 = 4;
     const FW_NORMAL: i32 = 400;
+    const FW_SEMIBOLD: i32 = 600;
 
     fn installed(families: &[&str]) -> Vec<u16> {
         let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -319,19 +376,179 @@ mod windows_gdi {
         wide(found.unwrap_or(families[0]))
     }
 
-    fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
-        static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if larp_core::i18n::char_width(c) == 2 {
+    fn ui_face(has_cjk: bool, traditional_cjk: bool) -> &'static [u16] {
+        static UI_LATIN: OnceLock<Vec<u16>> = OnceLock::new();
+        static UI_CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
+        static UI_CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
+        if has_cjk {
             if traditional_cjk {
-                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
+                UI_CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI"]))
             } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+                UI_CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"]))
             }
         } else {
-            LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
+            UI_LATIN.get_or_init(|| installed(&["Segoe UI Variable Text", "Segoe UI", "Inter", "Tahoma"]))
         }
+    }
+
+    fn mono_face(has_cjk: bool, traditional_cjk: bool) -> &'static [u16] {
+        static MONO_LATIN: OnceLock<Vec<u16>> = OnceLock::new();
+        if has_cjk {
+            ui_face(true, traditional_cjk)
+        } else {
+            MONO_LATIN.get_or_init(|| installed(&["Cascadia Mono", "Consolas", "Segoe UI"]))
+        }
+    }
+
+    fn style_face_weight(text: &str, style: TextStyle, traditional_cjk: bool) -> (&'static [u16], i32) {
+        let has_cjk = text.chars().any(|c| larp_core::i18n::char_width(c) == 2);
+        match style {
+            TextStyle::UiRegular => (ui_face(has_cjk, traditional_cjk), FW_NORMAL),
+            TextStyle::UiSemiBold => (ui_face(has_cjk, traditional_cjk), FW_SEMIBOLD),
+            TextStyle::MonoRegular => (mono_face(has_cjk, traditional_cjk), FW_NORMAL),
+            TextStyle::MonoSemiBold => (mono_face(has_cjk, traditional_cjk), FW_SEMIBOLD),
+        }
+    }
+
+    fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
+        if larp_core::i18n::char_width(c) == 2 {
+            ui_face(true, traditional_cjk)
+        } else {
+            mono_face(false, traditional_cjk)
+        }
+    }
+
+    type StringKey = (String, u32, TextStyle, bool);
+    const MAX_STRING_CACHE: usize = 2048;
+
+    pub(super) fn measure_string(
+        text: &str,
+        pixel_height: u32,
+        style: TextStyle,
+        traditional_cjk: bool,
+    ) -> (u32, u32) {
+        if text.is_empty() || pixel_height == 0 {
+            return (0, pixel_height);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let (face, weight) = style_face_weight(text, style, traditional_cjk);
+        let font_px = -(pixel_height as i32).max(8);
+        // SAFETY: self-owned DC and font object, released before returning.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return ((text.chars().count() as u32) * (pixel_height / 2).max(6), pixel_height);
+            }
+            let font = CreateFontW(font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            if font.is_null() {
+                DeleteDC(dc);
+                return ((text.chars().count() as u32) * (pixel_height / 2).max(6), pixel_height);
+            }
+            let old = SelectObject(dc, font);
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut extent);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            DeleteDC(dc);
+            (extent.cx.max(0) as u32, extent.cy.max(pixel_height as i32) as u32)
+        }
+    }
+
+    pub(super) fn rasterize_string(
+        text: &str,
+        pixel_height: u32,
+        style: TextStyle,
+        traditional_cjk: bool,
+    ) -> Option<TextBitmap> {
+        if text.is_empty() || pixel_height == 0 {
+            return None;
+        }
+        static CACHE: OnceLock<Mutex<HashMap<StringKey, TextBitmap>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (text.to_owned(), pixel_height, style, traditional_cjk);
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(hit.clone());
+        }
+
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let (face, weight) = style_face_weight(text, style, traditional_cjk);
+        let font_px = -(pixel_height as i32).max(8);
+
+        // SAFETY: self-owned DC, DIB section, and font object, released before returning.
+        let bmp_out = unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let font = CreateFontW(font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            if font.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut extent);
+            let w = (extent.cx.max(1) as u32) + 2;
+            let h = (extent.cy.max(pixel_height as i32) as u32) + 2;
+
+            let info = BitmapInfo {
+                header: BitmapInfoHeader {
+                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    width: w as i32,
+                    height: -(h as i32),
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: 0,
+                    x_pels_per_meter: 0,
+                    y_pels_per_meter: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+            if dib.is_null() || bits_ptr.is_null() {
+                if !dib.is_null() {
+                    DeleteObject(dib);
+                }
+                SelectObject(dc, old_font);
+                DeleteObject(font);
+                DeleteDC(dc);
+                return None;
+            }
+            let old_bmp = SelectObject(dc, dib);
+            let total = (w * h) as usize;
+            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, 0x00FF_FFFF);
+            TextOutW(dc, 1, 1, units.as_ptr(), units.len() as i32);
+            GdiFlush();
+
+            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
+            let mut alpha = Vec::with_capacity(total);
+            for &pixel in raw {
+                let r = (pixel >> 16) & 0xFF;
+                let g = (pixel >> 8) & 0xFF;
+                let b = pixel & 0xFF;
+                alpha.push(((r + 2 * g + b) / 4) as u8);
+            }
+
+            SelectObject(dc, old_bmp);
+            DeleteObject(dib);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            DeleteDC(dc);
+            TextBitmap { width: w, height: h, alpha }
+        };
+
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_STRING_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, bmp_out.clone());
+        Some(bmp_out)
     }
 
     type CacheKey = (char, u32, u32, bool);

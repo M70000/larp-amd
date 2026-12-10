@@ -1,17 +1,13 @@
-//! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
-//! Drawn on the host side, at the output size, after the title's frame is
-//! copied into the swap chain's buffer.
+//! Frosted-glass UI overlays drawn over the presented frame:
+//! - Settings menu (`larp_hle::settings`) in the center (`show_menu`)
+//! - Performance telemetry HUD ([`perf`]) in the top-left corner (`show_in_corner`)
+//! - Top notifications & pipeline progress (`show_toast` / `show_at_top`)
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, into an upload buffer of its own, and each
-//! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`). AMD's swap chain composites the same prepared
-//! panels over both the real and the interpolated frame. With none shown,
-//! the present reads one flag and nothing else is done.
+//! Each overlay is rasterised on CPU only when its content changes into a
+//! cached straight-alpha RGBA upload buffer (using cached anti-aliased
+//! TrueType typography via Windows GDI), then composited in D3D12 over a
+//! live frosted-glass backdrop blur of the presented frame behind the panel.
+//! When no overlay is visible, present reads a single atomic flag.
 
 mod font;
 pub mod perf;
@@ -19,7 +15,9 @@ pub mod perf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The colour of a span of text.
+use font::TextStyle;
+
+/// The colour tone of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Heading,
@@ -37,7 +35,7 @@ pub enum Tone {
     Rgb([u8; 3]),
 }
 
-/// What a row is, which sets its height and its background.
+/// What a row is in a grid panel (`F9` telemetry / progress).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Band {
     Plain,
@@ -47,24 +45,15 @@ pub enum Band {
     Selected,
     /// A thin row with a line across.
     Rule,
-    /// A bar graph across the row, oldest bar first, the newest against
-    /// the right margin: each bar's height (255 the row's) and colour.
-    /// Its spans are not drawn.
+    /// A bar graph across the row, oldest bar first, newest against right margin.
     Bars(Vec<(u8, Tone)>),
-    /// A row of two lines' height whose first span is drawn at twice the
-    /// size (each of its characters takes two columns); the other spans
-    /// stand on its baseline.
+    /// Double-height headline row (FPS readout in F9).
     Head,
-    /// A thin bar across the row, `thick` pixels high before scaling, a
-    /// pixel below the row's top: a dim track, the parts laid on it from
-    /// the left (each's length in 65,535ths of the track, and its colour),
-    /// and a light mark across the row's height at `mark` (the same
-    /// scale). The row is three pixels higher than the bar. Its spans are
-    /// not drawn.
+    /// Thin segmented meter bar (VRAM breakdown in F9).
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
 }
 
-/// Text at a column of the panel's grid.
+/// Text at a column of a grid panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub column: u16,
@@ -78,17 +67,87 @@ pub struct Row {
     pub spans: Vec<Span>,
 }
 
-/// A panel: rows of spans on a grid `columns` characters wide (what is
-/// past the edge is cut).
+/// A grid panel (`F9` telemetry / pipeline progress).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
 }
 
-/// A place a panel is drawn at, each with a panel of its own: the middle
-/// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// Minimalist vector icon for sidebar tabs in the F10 settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuIcon {
+    Picture,
+    Untested,
+    Discord,
+}
+
+/// One tab in the F10 settings left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuTab {
+    pub name: String,
+    pub subtitle: String,
+    pub icon: MenuIcon,
+    pub active: bool,
+}
+
+/// One row inside the F10 settings card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub label: String,
+    pub value: String,
+    pub value_tone: Tone,
+    pub when: String,
+    pub when_tone: Tone,
+    pub selected: bool,
+    pub editing: bool,
+    /// `Some(true/false)` renders a sleek frosted toggle switch alongside the value.
+    pub is_toggle: Option<bool>,
+}
+
+/// Structured state for the redesigned two-column sidebar F10 settings menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuView {
+    pub brand: String,
+    pub version: String,
+    pub tabs: Vec<MenuTab>,
+    pub page_title: String,
+    pub page_about: String,
+    pub counter: String,
+    pub items: Vec<MenuItem>,
+    pub scroll_top: usize,
+    pub scroll_visible: usize,
+    pub scroll_total: usize,
+    pub about: String,
+    pub effect: String,
+    pub effect_tone: Tone,
+    pub note: String,
+    pub hints: String,
+}
+
+/// Minimalist vector icon for top toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastIcon {
+    Camera,
+    Info,
+}
+
+/// Sleek frosted-glass toast notification shown at top-center (e.g. F12 screenshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastView {
+    pub icon: ToastIcon,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Content {
+    Grid(Panel),
+    Menu(MenuView),
+    Toast(ToastView),
+}
+
+/// Overlay placement slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
@@ -98,25 +157,20 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
-/// A place's panel: whether it shows, and the panel with its number (one
-/// more at each show, over all places).
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    content: Mutex<Option<(u64, Content)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
-/// Whether any panel shows: the one thing the present reads while none does.
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; 3];
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put(place: Place, content: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    *slot.content.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, content));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
@@ -128,134 +182,75 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
-/// Shows `panel` in the middle from the next present on, in place of the
-/// one shown there.
+/// Shows a grid `panel` in the middle from the next present on.
 pub fn show(panel: Panel) {
-    put(Place::Middle, panel);
+    put(Place::Middle, Content::Grid(panel));
 }
 
-/// Shows no panel in the middle from the next present on.
+/// Shows the redesigned sidebar-tabbed `MenuView` in the center of the screen.
+pub fn show_menu(view: MenuView) {
+    put(Place::Middle, Content::Menu(view));
+}
+
+/// Hides the center overlay.
 pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
+/// Shows `panel` in the top-left corner (`F9` telemetry).
 pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put(Place::Corner, Content::Grid(panel));
 }
 
-/// Shows no panel in the corner from the next present on.
+/// Hides the top-left corner overlay.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
+/// Shows `panel` in the top-center slot (pipeline progress).
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    put(Place::Top, Content::Grid(panel));
 }
 
-/// Shows no panel at the top from the next present on.
+/// Shows a frosted-glass toast notification in the top-center slot (`F12` screenshot, hints).
+pub fn show_toast(view: ToastView) {
+    put(Place::Top, Content::Toast(view));
+}
+
+/// Hides the top-center overlay.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Whether a panel is to be drawn.
+/// Whether any overlay is currently visible.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
-/// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
-/// pixel of space on either side and below it.
-const CELL_W: u32 = 12;
-const GLYPH_H: u32 = 18;
-/// Rows' heights before scaling, and the panel's margin.
-const ROW_H: u32 = 27;
-const TITLE_H: u32 = 38;
-const RULE_H: u32 = 13;
-const MARGIN: u32 = 22;
-
-/// How a panel is drawn: the scale of its pixels, and its spacing before
-/// scaling.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Look {
-    /// Pixels of the picture for one before scaling; need not be whole.
-    scale: f32,
-    /// Around the rows, and between the panel's sides and its text.
-    margin: u32,
-    /// A plain row's height.
-    row: u32,
-    /// A line around the panel (used only by the opaque fallback path).
-    border: bool,
+/// The embedded Aetos build version string.
+pub fn version() -> &'static str {
+    option_env!("LARP_VERSION").unwrap_or("aetos-1.0")
 }
 
-impl Look {
-    /// The settings menu's, at a whole scale.
-    fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: false }
-    }
+// ---------------------------------------------------------------------------
+// Palette & Drawing Primitives (Monochrome Smoked Frosted Glass)
+// ---------------------------------------------------------------------------
 
-    /// The corner panel's: closer set, with generous margin for rounded glass corners.
-    fn corner(scale: f32) -> Look {
-        Look { scale, margin: 16, row: 22, border: false }
-    }
-
-    /// A length before scaling, in the picture's pixels.
-    fn px(&self, v: u32) -> u32 {
-        (v as f32 * self.scale).round() as u32
-    }
-}
-
-const FALLBACK_BG: [u8; 3] = [14, 17, 26];
-const BORDER: [u8; 3] = [88, 134, 198];
-const MARK: [u8; 3] = [248, 251, 255];
+const FALLBACK_BG: [u8; 3] = [18, 19, 23];
+const BORDER_FALLBACK: [u8; 3] = [72, 74, 82];
+const MARK: [u8; 3] = [245, 247, 250];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [248, 251, 255],
-        Tone::Text => [226, 232, 245],
-        Tone::Dim => [156, 170, 194],
-        Tone::Value => [114, 224, 255],
-        Tone::Fixed => [255, 192, 114],
-        Tone::Now => [110, 236, 168],
-        Tone::Later => [255, 186, 112],
+        Tone::Heading => [246, 248, 252],
+        Tone::Text => [222, 226, 234],
+        Tone::Dim => [146, 152, 164],
+        Tone::Value => [236, 240, 248],
+        Tone::Fixed => [226, 194, 138],
+        Tone::Now => [164, 214, 184],
+        Tone::Later => [224, 194, 144],
         Tone::Rgb(colour) => colour,
     }
-}
-
-fn row_height(band: &Band, look: &Look) -> u32 {
-    match band {
-        Band::Title => TITLE_H,
-        Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
-        Band::Meter { thick, .. } => u32::from(*thick) + 4,
-        Band::Plain | Band::Selected => look.row,
-    }
-}
-
-/// Where the first row starts before scaling: a title row flush with the
-/// frosted card top (rounded-clipped in the glass shader), any other a margin below it.
-fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 0 } else { look.margin }
-}
-
-/// The panel's size in pixels before scaling.
-fn size(panel: &Panel, look: &Look) -> (u32, u32) {
-    let width = 2 * look.margin + u32::from(panel.columns) * CELL_W;
-    let height = top(panel, look) + look.margin + panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>();
-    (width, height)
-}
-
-/// The largest whole scale at which the menu's panel fits the output, from
-/// one for each 1080 rows of it; 0 if it does not fit at 1.
-fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
-    let (w, h) = size(panel, &Look::menu(1));
-    let mut s = (height / 1080).max(1);
-    while s > 0 && (w * s > width || h * s > height) {
-        s -= 1;
-    }
-    s
 }
 
 /// A panel drawn: `width` x `height` pixels, straight RGBA, rows top to bottom.
@@ -293,150 +288,829 @@ fn blend_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-/// Draws `panel` as `look` has it onto a transparent RGBA surface so the GPU
-/// glassmorphism shader composites frosted blur, rounded edges, inner glow,
-/// and iridescent rim lighting cleanly behind it.
-fn raster(panel: &Panel, look: Look) -> Picture {
+struct Canvas {
+    w: u32,
+    h: u32,
+    px: Vec<[u8; 4]>,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Self {
+        let (w, h) = (w.max(1), h.max(1));
+        Self {
+            w,
+            h,
+            px: vec![[0, 0, 0, 0]; (w * h) as usize],
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, x: i32, y: i32, col: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || col[3] == 0 {
+            return;
+        }
+        let idx = (y as u32 * self.w + x as u32) as usize;
+        self.px[idx] = blend_over(self.px[idx], col);
+    }
+
+    fn fill_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, col: [u8; 4]) {
+        let (x0, x1) = (x0.min(self.w), x1.min(self.w));
+        let (y0, y1) = (y0.min(self.h), y1.min(self.h));
+        for y in y0..y1 {
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                self.px[row + x as usize] = blend_over(self.px[row + x as usize], col);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle with optional fill and 1px hairline border.
+    fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Option<[u8; 4]>, border: Option<[u8; 4]>) {
+        if w <= 0.5 || h <= 0.5 {
+            return;
+        }
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let x0 = (x.floor() as i32 - 1).max(0) as u32;
+        let y0 = (y.floor() as i32 - 1).max(0) as u32;
+        let x1 = ((x + w).ceil() as u32 + 1).min(self.w);
+        let y1 = ((y + h).ceil() as u32 + 1).min(self.h);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let bx = (w * 0.5 - r).max(0.0);
+        let by = (h * 0.5 - r).max(0.0);
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - by;
+            let row = (py * self.w) as usize;
+            for px_x in x0..x1 {
+                let dx = (px_x as f32 + 0.5 - cx).abs() - bx;
+                let sd = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                if let Some(fc) = fill {
+                    let cov = (0.5 - sd).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (f32::from(fc[3]) * cov).round() as u8;
+                        self.px[row + px_x as usize] = blend_over(self.px[row + px_x as usize], [fc[0], fc[1], fc[2], a]);
+                    }
+                }
+                if let Some(bc) = border {
+                    // 1px crisp anti-aliased inside-edge stroke.
+                    let stroke = (1.0 - (sd + 0.5).abs()).clamp(0.0, 1.0);
+                    if stroke > 0.0 {
+                        let a = (f32::from(bc[3]) * stroke).round() as u8;
+                        self.px[row + px_x as usize] = blend_over(self.px[row + px_x as usize], [bc[0], bc[1], bc[2], a]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, fill: [u8; 4]) {
+        self.rounded_rect(cx - r, cy - r, r * 2.0, r * 2.0, r, Some(fill), None);
+    }
+
+    /// Anti-aliased line segment of thickness `thick` px.
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: [u8; 4]) {
+        let min_x = (x0.min(x1) - thick - 1.0).floor().max(0.0) as u32;
+        let max_x = (x0.max(x1) + thick + 1.0).ceil().min(self.w as f32) as u32;
+        let min_y = (y0.min(y1) - thick - 1.0).floor().max(0.0) as u32;
+        let max_y = (y0.max(y1) + thick + 1.0).ceil().min(self.h as f32) as u32;
+        let (vx, vy) = (x1 - x0, y1 - y0);
+        let len2 = (vx * vx + vy * vy).max(1e-5);
+        let half = thick * 0.5;
+        for py in min_y..max_y {
+            let row = (py * self.w) as usize;
+            for px_x in min_x..max_x {
+                let (pxf, pyf) = (px_x as f32 + 0.5 - x0, py as f32 + 0.5 - y0);
+                let t = ((pxf * vx + pyf * vy) / len2).clamp(0.0, 1.0);
+                let dist = (pxf - vx * t).hypot(pyf - vy * t) - half;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (f32::from(col[3]) * cov).round() as u8;
+                    self.px[row + px_x as usize] = blend_over(self.px[row + px_x as usize], [col[0], col[1], col[2], a]);
+                }
+            }
+        }
+    }
+
+    /// Draws anti-aliased TrueType text at `(x, y)` clipped to `max_x` with subtle drop shadow.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_x: u32,
+        pixel_height: u32,
+        style: TextStyle,
+        colour: [u8; 3],
+        alpha_mul: f32,
+        traditional_cjk: bool,
+    ) -> u32 {
+        if text.is_empty() || pixel_height == 0 {
+            return 0;
+        }
+        let Some(bmp) = font::rasterize_text(text, pixel_height, style, traditional_cjk) else {
+            return 0;
+        };
+        let clip_x = max_x.min(self.w) as i32;
+        for gy in 0..bmp.height {
+            let dy = y + gy as i32;
+            if dy < 0 || dy >= self.h as i32 {
+                continue;
+            }
+            for gx in 0..bmp.width {
+                let dx = x + gx as i32;
+                if dx < 0 || dx >= clip_x {
+                    continue;
+                }
+                let a = bmp.alpha[(gy * bmp.width + gx) as usize];
+                if a == 0 {
+                    continue;
+                }
+                let af = (f32::from(a) * alpha_mul).round().clamp(0.0, 255.0) as u8;
+                // Subtle soft shadow 1px below for razor-sharp contrast over bright scenes.
+                let sa = ((u32::from(af) * 105) / 255) as u8;
+                if sa > 0 {
+                    self.put(dx, dy + 1, [0, 0, 0, sa]);
+                }
+                self.put(dx, dy, [colour[0], colour[1], colour[2], af]);
+            }
+        }
+        bmp.width
+    }
+
+    /// Draws `text` right-aligned ending at `right_x`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_right(
+        &mut self,
+        text: &str,
+        right_x: i32,
+        y: i32,
+        min_x: i32,
+        pixel_height: u32,
+        style: TextStyle,
+        colour: [u8; 3],
+        alpha_mul: f32,
+        traditional_cjk: bool,
+    ) {
+        let (tw, _) = font::measure_text(text, pixel_height, style, traditional_cjk);
+        let x = (right_x - tw as i32).max(min_x);
+        self.draw_text(text, x, y, right_x.max(0) as u32, pixel_height, style, colour, alpha_mul, traditional_cjk);
+    }
+
+    /// Minimalist Aetos geometric emblem (clean double-chevron wing mark).
+    fn draw_aetos_mark(&mut self, cx: f32, cy: f32, s: f32, col: [u8; 4]) {
+        let t = (1.7 * s).max(1.2);
+        // Outer chevron peak (eagle wing silhouette).
+        self.line(cx - 6.5 * s, cy + 4.0 * s, cx, cy - 5.5 * s, t, col);
+        self.line(cx, cy - 5.5 * s, cx + 6.5 * s, cy + 4.0 * s, t, col);
+        // Inner horizontal wing bar.
+        self.line(cx - 3.6 * s, cy + 1.5 * s, cx + 3.6 * s, cy + 1.5 * s, t * 0.85, [col[0], col[1], col[2], (f32::from(col[3]) * 0.72) as u8]);
+    }
+
+    /// Minimalist sidebar tab icon drawn with crisp anti-aliased vector strokes.
+    fn draw_menu_icon(&mut self, icon: MenuIcon, cx: f32, cy: f32, s: f32, col: [u8; 4]) {
+        let t = (1.45 * s).max(1.1);
+        match icon {
+            MenuIcon::Picture => {
+                // Sleek display monitor frame + stand.
+                self.rounded_rect(cx - 7.5 * s, cy - 5.5 * s, 15.0 * s, 10.0 * s, 2.2 * s, None, Some(col));
+                self.line(cx - 3.5 * s, cy + 6.5 * s, cx + 3.5 * s, cy + 6.5 * s, t, col);
+                self.line(cx, cy + 4.5 * s, cx, cy + 6.5 * s, t, col);
+            }
+            MenuIcon::Untested => {
+                // Sleek 3-bar equalizer / tuning sliders.
+                for (dy, kx) in [(-4.2 * s, -2.5 * s), (0.0, 2.8 * s), (4.2 * s, -1.0 * s)] {
+                    self.line(cx - 6.8 * s, cy + dy, cx + 6.8 * s, cy + dy, (1.2 * s).max(1.0), [col[0], col[1], col[2], (f32::from(col[3]) * 0.55) as u8]);
+                    self.circle(cx + kx, cy + dy, (2.1 * s).max(1.5), col);
+                }
+            }
+            MenuIcon::Discord => {
+                // Sleek rounded chat / signal pill with two eyes/nodes.
+                self.rounded_rect(cx - 7.5 * s, cy - 5.5 * s, 15.0 * s, 11.0 * s, 4.2 * s, None, Some(col));
+                self.circle(cx - 2.6 * s, cy, (1.5 * s).max(1.2), col);
+                self.circle(cx + 2.6 * s, cy, (1.5 * s).max(1.2), col);
+            }
+        }
+    }
+
+    /// Minimalist camera or info vector icon for toast notifications.
+    fn draw_toast_icon(&mut self, icon: ToastIcon, cx: f32, cy: f32, s: f32, col: [u8; 4]) {
+        match icon {
+            ToastIcon::Camera => {
+                self.rounded_rect(cx - 8.0 * s, cy - 4.5 * s, 16.0 * s, 11.0 * s, 2.5 * s, None, Some(col));
+                self.rounded_rect(cx - 3.2 * s, cy - 6.8 * s, 6.4 * s, 2.8 * s, 1.0 * s, Some(col), None);
+                self.rounded_rect(cx - 3.2 * s, cy - 2.0 * s, 6.4 * s, 6.4 * s, 3.2 * s, None, Some(col));
+                self.circle(cx, cy + 1.2 * s, (1.3 * s).max(1.0), col);
+            }
+            ToastIcon::Info => {
+                self.rounded_rect(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s, 7.0 * s, None, Some(col));
+                self.circle(cx, cy - 3.2 * s, (1.2 * s).max(1.0), col);
+                self.line(cx, cy - 0.5 * s, cx, cy + 4.0 * s, (1.5 * s).max(1.2), col);
+            }
+        }
+    }
+
+    fn into_picture(self) -> Picture {
+        Picture {
+            width: self.w,
+            height: self.h,
+            pixels: self.px,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Luxury Two-Column Sidebar F10 Menu Renderer (MenuView)
+// ---------------------------------------------------------------------------
+
+const MENU_BASE_W: f32 = 940.0;
+const MENU_BASE_H: f32 = 610.0;
+
+fn menu_scale(back_w: u32, back_h: u32) -> Option<f32> {
+    // Target crisp ~54% height on 1080p/1440p/4K, snapped to clean 0.125 increments.
+    let ideal = (back_h as f32 / 1120.0).clamp(0.75, 2.25);
+    let max_fit = ((back_w as f32 * 0.88) / MENU_BASE_W)
+        .min((back_h as f32 * 0.88) / MENU_BASE_H);
+    let s = ((ideal.min(max_fit) * 8.0).floor() / 8.0).max(0.5);
+    if (MENU_BASE_W * s) as u32 <= back_w && (MENU_BASE_H * s) as u32 <= back_h {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Word-wraps `text` by measured TrueType pixel width into at most `max_lines` lines.
+fn wrap_px(text: &str, max_width: u32, pixel_height: u32, style: TextStyle, traditional_cjk: bool, max_lines: usize) -> Vec<String> {
+    if text.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
+        let (w, _) = font::measure_text(&candidate, pixel_height, style, traditional_cjk);
+        if w <= max_width || current.is_empty() {
+            current = candidate;
+        } else {
+            lines.push(current);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            current = word.to_owned();
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    lines
+}
+
+fn raster_menu(view: &MenuView, s: f32) -> Picture {
+    let px = |v: f32| (v * s).round() as u32;
+    let pxi = |v: f32| (v * s).round() as i32;
+    let w = px(MENU_BASE_W);
+    let h = px(MENU_BASE_H);
+    let mut c = Canvas::new(w, h);
+    let trad = larp_core::i18n::language() == "zh-TW";
+    let one = (1.0 * s).round().max(1.0) as u32;
+
+    // --- Left Sidebar (subtle darker smoked plane + 1px hairline separator) ---
+    let sidebar_w = px(236.0);
+    c.fill_rect(0, 0, sidebar_w, h, [6, 7, 10, 62]);
+    c.fill_rect(sidebar_w, 0, sidebar_w + one, h, [255, 255, 255, 24]);
+
+    // Brand header block (top-left of sidebar)
+    let brand_h = px(64.0);
+    c.rounded_rect(18.0 * s, 16.0 * s, 32.0 * s, 32.0 * s, 8.0 * s, Some([255, 255, 255, 18]), Some([255, 255, 255, 36]));
+    c.draw_aetos_mark(34.0 * s, 32.0 * s, s * 0.95, [246, 248, 252, 238]);
+    c.draw_text(
+        &view.brand,
+        pxi(60.0),
+        pxi(21.0),
+        sidebar_w.saturating_sub(px(52.0)),
+        px(17.5).max(12),
+        TextStyle::UiSemiBold,
+        [246, 248, 252],
+        0.96,
+        trad,
+    );
+    // Compact version pill ("1.0")
+    let short_ver = view.version.strip_prefix("aetos-").unwrap_or(&view.version);
+    c.rounded_rect(180.0 * s, 22.0 * s, 38.0 * s, 20.0 * s, 6.0 * s, Some([255, 255, 255, 16]), Some([255, 255, 255, 28]));
+    let (vw, _) = font::measure_text(short_ver, px(11.0).max(9), TextStyle::UiSemiBold, trad);
+    let vx = pxi(199.0) - (vw as i32 / 2);
+    c.draw_text(short_ver, vx, pxi(25.0), sidebar_w - px(14.0), px(11.0).max(9), TextStyle::UiSemiBold, [220, 226, 236], 0.82, trad);
+    // Subtle brand bottom divider
+    c.fill_rect(px(14.0), brand_h, sidebar_w - px(14.0), brand_h + one, [255, 255, 255, 16]);
+
+    // Vertical Sidebar Tabs (inspired directly by reference screenshot 3)
+    let mut tab_y = 78.0f32;
+    for tab in &view.tabs {
+        let th = 58.0f32;
+        if tab.active {
+            c.rounded_rect(
+                12.0 * s,
+                tab_y * s,
+                212.0 * s,
+                th * s,
+                10.0 * s,
+                Some([255, 255, 255, 24]),
+                Some([255, 255, 255, 44]),
+            );
+            // Crisp monochrome left vertical indicator pill
+            c.rounded_rect(15.5 * s, (tab_y + 14.0) * s, 3.0 * s, 30.0 * s, 1.5 * s, Some([250, 251, 254, 235]), None);
+        }
+        let icon_col = if tab.active { [248, 250, 254, 240] } else { [210, 216, 226, 130] };
+        c.draw_menu_icon(tab.icon, 36.0 * s, (tab_y + th * 0.5) * s, s, icon_col);
+        c.draw_text(
+            &tab.name,
+            pxi(56.0),
+            pxi(tab_y + 11.0),
+            sidebar_w - px(18.0),
+            px(14.0).max(11),
+            if tab.active { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
+            if tab.active { [248, 250, 254] } else { [218, 222, 230] },
+            if tab.active { 0.98 } else { 0.78 },
+            trad,
+        );
+        c.draw_text(
+            &tab.subtitle,
+            pxi(56.0),
+            pxi(tab_y + 31.0),
+            sidebar_w - px(18.0),
+            px(11.2).max(9),
+            TextStyle::UiRegular,
+            [188, 194, 206],
+            if tab.active { 0.68 } else { 0.44 },
+            trad,
+        );
+        tab_y += th + 8.0;
+    }
+
+    // Bottom Sidebar Footer Card (hardware/version + option counter pill)
+    let footer_div_y = px(534.0);
+    c.fill_rect(px(14.0), footer_div_y, sidebar_w - px(14.0), footer_div_y + one, [255, 255, 255, 16]);
+    c.rounded_rect(
+        12.0 * s,
+        548.0 * s,
+        212.0 * s,
+        46.0 * s,
+        10.0 * s,
+        Some([255, 255, 255, 12]),
+        Some([255, 255, 255, 22]),
+    );
+    c.circle(32.0 * s, 571.0 * s, 11.0 * s, [255, 255, 255, 24]);
+    c.draw_aetos_mark(32.0 * s, 571.0 * s, s * 0.65, [246, 248, 252, 230]);
+    c.draw_text(
+        &view.version,
+        pxi(50.0),
+        pxi(562.0),
+        px(164.0),
+        px(12.2).max(10),
+        TextStyle::UiSemiBold,
+        [232, 236, 244],
+        0.88,
+        trad,
+    );
+    // Right counter badge ("1 / 22")
+    c.rounded_rect(164.0 * s, 559.0 * s, 50.0 * s, 24.0 * s, 6.0 * s, Some([255, 255, 255, 16]), Some([255, 255, 255, 26]));
+    let (cw, _) = font::measure_text(&view.counter, px(11.2).max(9), TextStyle::UiRegular, trad);
+    let cx = pxi(189.0) - (cw as i32 / 2);
+    c.draw_text(&view.counter, cx, pxi(563.0), px(214.0), px(11.2).max(9), TextStyle::UiRegular, [224, 228, 236], 0.82, trad);
+
+    // --- Right Main Content Pane ---
+    let main_x = 260.0f32;
+    let main_w = MENU_BASE_W - main_x - 22.0; // 658 logical px
+    let main_r = main_x + main_w;
+
+    // Top Page Title + Page Subtitle
+    c.draw_text(
+        &view.page_title,
+        pxi(main_x + 2.0),
+        pxi(18.0),
+        px(main_x + 280.0),
+        px(21.0).max(14),
+        TextStyle::UiSemiBold,
+        [248, 250, 254],
+        0.98,
+        trad,
+    );
+    c.draw_text_right(
+        &view.page_about,
+        pxi(main_r - 2.0),
+        pxi(25.0),
+        pxi(main_x + 220.0),
+        px(12.2).max(10),
+        TextStyle::UiRegular,
+        [188, 194, 206],
+        0.62,
+        trad,
+    );
+
+    // Main Inner Frosted Glass Settings Card
+    let card_y = 58.0f32;
+    let card_h = 408.0f32;
+    c.rounded_rect(
+        main_x * s,
+        card_y * s,
+        main_w * s,
+        card_h * s,
+        12.0 * s,
+        Some([255, 255, 255, 10]),
+        Some([255, 255, 255, 24]),
+    );
+
+    let row_h = 34.0f32;
+    let list_pad_x = 12.0f32;
+    let list_pad_y = 10.0f32;
+    let has_scroll = view.scroll_total > view.scroll_visible && view.scroll_visible > 0;
+    let scroll_reserve = if has_scroll { 12.0f32 } else { 0.0 };
+    let row_w = main_w - list_pad_x * 2.0 - scroll_reserve;
+
+    for (idx, item) in view.items.iter().enumerate() {
+        let ry = card_y + list_pad_y + idx as f32 * row_h;
+        if ry + row_h > card_y + card_h - 4.0 {
+            break;
+        }
+        let rx = main_x + list_pad_x;
+        if item.selected {
+            c.rounded_rect(
+                rx * s,
+                (ry + 1.0) * s,
+                row_w * s,
+                (row_h - 2.0) * s,
+                8.0 * s,
+                Some([255, 255, 255, 26]),
+                Some([255, 255, 255, 54]),
+            );
+            c.rounded_rect((rx + 3.0) * s, (ry + 8.0) * s, 2.5 * s, (row_h - 16.0) * s, 1.25 * s, Some([248, 250, 254, 235]), None);
+        } else if idx + 1 < view.items.len() {
+            c.fill_rect(
+                px(rx + 8.0),
+                px(ry + row_h),
+                px(rx + row_w - 8.0),
+                px(ry + row_h) + one,
+                [255, 255, 255, 10],
+            );
+        }
+
+        // Left: Setting label
+        let label_col = if item.selected { [248, 250, 254] } else { [224, 228, 236] };
+        c.draw_text(
+            &item.label,
+            pxi(rx + 14.0),
+            pxi(ry + 8.0),
+            px(rx + 290.0),
+            px(13.5).max(10),
+            if item.selected { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
+            label_col,
+            if item.selected { 0.98 } else { 0.86 },
+            trad,
+        );
+
+        // Middle-Right: Frosted Toggle Switch OR Frosted Dropdown Pill
+        let ctrl_x = rx + 298.0;
+        let ctrl_w = 204.0;
+        if let Some(is_on) = item.is_toggle
+            && !item.editing
+        {
+            // Sleek monochrome frosted toggle capsule
+            let sw_w = 36.0f32;
+            let sw_h = 19.0f32;
+            let sw_y = ry + (row_h - sw_h) * 0.5;
+            if is_on {
+                c.rounded_rect(
+                    ctrl_x * s,
+                    sw_y * s,
+                    sw_w * s,
+                    sw_h * s,
+                    (sw_h * 0.5) * s,
+                    Some([242, 245, 250, 200]),
+                    Some([255, 255, 255, 220]),
+                );
+                c.circle((ctrl_x + sw_w - sw_h * 0.5) * s, (sw_y + sw_h * 0.5) * s, 6.8 * s, [24, 26, 32, 245]);
+            } else {
+                c.rounded_rect(
+                    ctrl_x * s,
+                    sw_y * s,
+                    sw_w * s,
+                    sw_h * s,
+                    (sw_h * 0.5) * s,
+                    Some([255, 255, 255, 20]),
+                    Some([255, 255, 255, 44]),
+                );
+                c.circle((ctrl_x + sw_h * 0.5) * s, (sw_y + sw_h * 0.5) * s, 6.5 * s, [190, 196, 208, 175]);
+            }
+            c.draw_text(
+                &item.value,
+                pxi(ctrl_x + sw_w + 10.0),
+                pxi(ry + 8.5),
+                px(ctrl_x + ctrl_w),
+                px(12.8).max(10),
+                if is_on { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
+                if is_on { [244, 246, 250] } else { [164, 170, 182] },
+                0.92,
+                trad,
+            );
+        } else {
+            // Sleek frosted glass dropdown control (inspired by "General config v" in reference 3)
+            let pill_h = 24.0f32;
+            let pill_y = ry + (row_h - pill_h) * 0.5;
+            let (fill_a, rim_a) = if item.editing {
+                (44u8, 108u8)
+            } else if item.selected {
+                (22u8, 48u8)
+            } else {
+                (14u8, 28u8)
+            };
+            c.rounded_rect(
+                ctrl_x * s,
+                pill_y * s,
+                ctrl_w * s,
+                pill_h * s,
+                6.0 * s,
+                Some([255, 255, 255, fill_a]),
+                Some([255, 255, 255, rim_a]),
+            );
+            let vc = tone(item.value_tone);
+            c.draw_text(
+                &item.value,
+                pxi(ctrl_x + 10.0),
+                pxi(pill_y + 3.5),
+                px(ctrl_x + ctrl_w - 22.0),
+                px(12.5).max(10),
+                if item.editing || item.selected { TextStyle::UiSemiBold } else { TextStyle::UiRegular },
+                vc,
+                0.95,
+                trad,
+            );
+            // Tiny minimalist dropdown chevron on the right of the pill
+            if !item.editing {
+                let chx = (ctrl_x + ctrl_w - 13.0) * s;
+                let chy = (pill_y + pill_h * 0.5) * s;
+                let chc = [220, 226, 236, if item.selected { 175 } else { 100 }];
+                c.line(chx - 3.0 * s, chy - 1.5 * s, chx, chy + 1.8 * s, (1.2 * s).max(1.0), chc);
+                c.line(chx, chy + 1.8 * s, chx + 3.0 * s, chy - 1.5 * s, (1.2 * s).max(1.0), chc);
+            }
+        }
+
+        // Far-Right: Refined muted effect tag ("now", "next start", etc.)
+        let wc = tone(item.when_tone);
+        c.draw_text_right(
+            &item.when,
+            pxi(rx + row_w - 10.0),
+            pxi(ry + 9.0),
+            pxi(ctrl_x + ctrl_w + 6.0),
+            px(11.6).max(9),
+            TextStyle::UiRegular,
+            wc,
+            0.84,
+            trad,
+        );
+    }
+
+    // Slim frosted glass scrollbar inside the settings card
+    if has_scroll {
+        let track_x = main_x + main_w - 10.0;
+        let track_y = card_y + 14.0;
+        let track_h = card_h - 28.0;
+        c.rounded_rect(track_x * s, track_y * s, 3.0 * s, track_h * s, 1.5 * s, Some([255, 255, 255, 18]), None);
+        let frac = (view.scroll_visible as f32 / view.scroll_total as f32).clamp(0.12, 1.0);
+        let thumb_h = (track_h * frac).max(24.0);
+        let max_top = view.scroll_total.saturating_sub(view.scroll_visible).max(1) as f32;
+        let pos = (view.scroll_top as f32 / max_top).clamp(0.0, 1.0);
+        let thumb_y = track_y + (track_h - thumb_h) * pos;
+        c.rounded_rect(track_x * s, thumb_y * s, 3.0 * s, thumb_h * s, 1.5 * s, Some([244, 246, 250, 118]), None);
+    }
+
+    // --- Bottom Inspector Glass Card (Selected Setting Description & Effect) ---
+    let desc_y = 478.0f32;
+    let desc_h = 88.0f32;
+    c.rounded_rect(
+        main_x * s,
+        desc_y * s,
+        main_w * s,
+        desc_h * s,
+        10.0 * s,
+        Some([255, 255, 255, 9]),
+        Some([255, 255, 255, 20]),
+    );
+    let desc_px = px(12.6).max(10);
+    let about_lines = wrap_px(&view.about, px(main_w - 28.0), desc_px, TextStyle::UiRegular, trad, 2);
+    for (i, line) in about_lines.iter().enumerate() {
+        c.draw_text(
+            line,
+            pxi(main_x + 14.0),
+            pxi(desc_y + 11.0 + i as f32 * 19.0),
+            px(main_r - 14.0),
+            desc_px,
+            TextStyle::UiRegular,
+            [226, 230, 238],
+            0.88,
+            trad,
+        );
+    }
+    c.draw_text(
+        &view.effect,
+        pxi(main_x + 14.0),
+        pxi(desc_y + 56.0),
+        px(main_r - 14.0),
+        px(12.0).max(9),
+        TextStyle::UiSemiBold,
+        tone(view.effect_tone),
+        0.90,
+        trad,
+    );
+    if !view.note.is_empty() {
+        c.draw_text_right(
+            &view.note,
+            pxi(main_r - 14.0),
+            pxi(desc_y + 56.0),
+            pxi(main_x + 260.0),
+            px(11.8).max(9),
+            TextStyle::UiRegular,
+            tone(Tone::Later),
+            0.88,
+            trad,
+        );
+    }
+
+    // --- Minimalist Footer Hints ---
+    c.draw_text(
+        &view.hints,
+        pxi(main_x + 4.0),
+        pxi(577.0),
+        px(main_r - 4.0),
+        px(11.8).max(9),
+        TextStyle::UiRegular,
+        [190, 196, 208],
+        0.58,
+        trad,
+    );
+
+    c.into_picture()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Luxury Frosted Toast Notification Renderer (ToastView — F12 Screenshot)
+// ---------------------------------------------------------------------------
+
+fn raster_toast(view: &ToastView, s: f32) -> Picture {
+    let trad = larp_core::i18n::language() == "zh-TW";
+    let px = |v: f32| (v * s).round() as u32;
+    let pxi = |v: f32| (v * s).round() as i32;
+    let title_h = px(13.5).max(11);
+    let sub_h = px(11.5).max(9);
+    let (tw, _) = font::measure_text(&view.title, title_h, TextStyle::UiSemiBold, trad);
+    let (sw, _) = font::measure_text(&view.subtitle, sub_h, TextStyle::UiRegular, trad);
+    let text_w = tw.max(sw);
+    let has_sub = !view.subtitle.is_empty();
+    let w = (px(66.0) + text_w + px(22.0)).clamp(px(240.0), px(620.0));
+    let h = if has_sub { px(56.0) } else { px(44.0) };
+
+    let mut c = Canvas::new(w, h);
+    // Frosted icon badge on the left
+    let badge = 32.0 * s;
+    let bx = 14.0 * s;
+    let by = (h as f32 - badge) * 0.5;
+    c.rounded_rect(bx, by, badge, badge, 8.0 * s, Some([255, 255, 255, 20]), Some([255, 255, 255, 36]));
+    c.draw_toast_icon(view.icon, bx + badge * 0.5, by + badge * 0.5, s * 0.9, [246, 248, 252, 238]);
+
+    let tx = pxi(58.0);
+    if has_sub {
+        c.draw_text(&view.title, tx, pxi(10.5), w - px(16.0), title_h, TextStyle::UiSemiBold, [246, 248, 252], 0.96, trad);
+        c.draw_text(&view.subtitle, tx, pxi(30.5), w - px(16.0), sub_h, TextStyle::UiRegular, [190, 196, 208], 0.72, trad);
+    } else {
+        c.draw_text(&view.title, tx, pxi(13.5), w - px(16.0), title_h, TextStyle::UiSemiBold, [246, 248, 252], 0.96, trad);
+    }
+    c.into_picture()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Refined Grid Panel Renderer (F9 Telemetry HUD & Shader Progress Bar)
+// ---------------------------------------------------------------------------
+
+const CELL_W: u32 = 10;
+const ROW_H: u32 = 22;
+const TITLE_H: u32 = 34;
+const RULE_H: u32 = 10;
+const MARGIN: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    scale: f32,
+    margin: u32,
+    row: u32,
+    border: bool,
+}
+
+impl Look {
+    fn menu(scale: u32) -> Look {
+        Look { scale: scale as f32, margin: 20, row: 25, border: false }
+    }
+
+    fn corner(scale: f32) -> Look {
+        Look { scale, margin: MARGIN, row: ROW_H, border: false }
+    }
+
+    fn px(&self, v: u32) -> u32 {
+        (v as f32 * self.scale).round() as u32
+    }
+}
+
+fn row_height(band: &Band, look: &Look) -> u32 {
+    match band {
+        Band::Title => TITLE_H,
+        Band::Rule => RULE_H,
+        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Meter { thick, .. } => u32::from(*thick) + 4,
+        Band::Plain | Band::Selected => look.row,
+    }
+}
+
+fn top(panel: &Panel, look: &Look) -> u32 {
+    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 0 } else { look.margin }
+}
+
+fn size(panel: &Panel, look: &Look) -> (u32, u32) {
+    let width = 2 * look.margin + u32::from(panel.columns) * CELL_W;
+    let height = top(panel, look) + look.margin + panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>();
+    (width, height)
+}
+
+fn scale_grid(panel: &Panel, width: u32, height: u32) -> u32 {
+    let (w, h) = size(panel, &Look::menu(1));
+    let mut s = (height / 1080).max(1);
+    while s > 0 && (w * s > width || h * s > height) {
+        s -= 1;
+    }
+    s
+}
+
+fn raster_grid(panel: &Panel, look: Look) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![[0u8, 0, 0, 0]; (width * height) as usize];
-    let blend_rect = |pixels: &mut [[u8; 4]], x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 4]| {
-        let (x0, x1) = (x0.min(width), x1.min(width));
-        for y in y0..y1.min(height) {
-            let row = (y * width) as usize;
-            for x in x0..x1 {
-                let idx = row + x as usize;
-                pixels[idx] = blend_over(pixels[idx], colour);
-            }
-        }
-    };
+    let mut c = Canvas::new(width, height);
+    let trad = larp_core::i18n::language() == "zh-TW";
+    let s = look.scale;
+
     if look.border {
-        let b = [BORDER[0], BORDER[1], BORDER[2], 210];
-        blend_rect(&mut pixels, 0, 0, width, one, b);
-        blend_rect(&mut pixels, 0, height - one, width, height, b);
-        blend_rect(&mut pixels, 0, 0, one, height, b);
-        blend_rect(&mut pixels, width - one, 0, width, height, b);
+        let b = [BORDER_FALLBACK[0], BORDER_FALLBACK[1], BORDER_FALLBACK[2], 210];
+        c.fill_rect(0, 0, width, one, b);
+        c.fill_rect(0, height - one, width, height, b);
+        c.fill_rect(0, 0, one, height, b);
+        c.fill_rect(width - one, 0, width, height, b);
     }
+
     let mut y = top(panel, &look);
-    // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, bool, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => {
-                // Sleek frosted translucent glass header with subtle vertical sheen
-                // and an iridescent cyan-to-violet luminous bottom hairline.
-                let span_y = y1.saturating_sub(y0).max(1);
-                for py in y0..y1.min(height) {
-                    let t = (py - y0) as f32 / span_y as f32;
-                    let a = (30.0 - 16.0 * t).round().clamp(10.0, 34.0) as u8;
-                    let row_off = (py * width) as usize;
-                    for px_x in 0..width {
-                        let u = px_x as f32 / width.max(1) as f32;
-                        let r = (180.0 + 48.0 * u).round() as u8;
-                        let g = (224.0 - 34.0 * u).round() as u8;
-                        let b = 255u8;
-                        pixels[row_off + px_x as usize] = blend_over(pixels[row_off + px_x as usize], [r, g, b, a]);
-                    }
-                }
-                let line_y0 = y1.saturating_sub(one);
-                for py in line_y0..y1.min(height) {
-                    let row_off = (py * width) as usize;
-                    for px_x in 0..width {
-                        let u = px_x as f32 / width.max(1) as f32;
-                        let edge_fade = (1.0 - (2.0 * u - 1.0).abs().powi(4)).clamp(0.25, 1.0);
-                        let r = (88.0 + 130.0 * u).round().clamp(0.0, 255.0) as u8;
-                        let g = (218.0 - 92.0 * u + 40.0 * (u * (1.0 - u))).round().clamp(0.0, 255.0) as u8;
-                        let b = (255.0 - 36.0 * u).round().clamp(0.0, 255.0) as u8;
-                        let a = (118.0 * edge_fade).round() as u8;
-                        pixels[row_off + px_x as usize] = blend_over(pixels[row_off + px_x as usize], [r, g, b, a]);
-                    }
-                }
+                // Clean monochrome frosted header strip + crisp 1px neutral hairline.
+                c.fill_rect(0, y0, width, y1, [255, 255, 255, 14]);
+                c.fill_rect(0, y1.saturating_sub(one), width, y1, [255, 255, 255, 28]);
             }
             Band::Selected => {
-                // Rounded frosted-cyan glass pill selection with bright left accent bar
-                // and crisp top inner specular highlight.
                 let pad_x = px(look.margin / 2);
-                let x0 = pad_x.min(width);
-                let x1 = width.saturating_sub(pad_x).max(x0);
-                let pill_w = x1.saturating_sub(x0) as f32;
-                let pill_h = y1.saturating_sub(y0) as f32;
-                let r = (pill_h * 0.28).clamp(4.0, 10.0);
-                let accent_w = (3.0 * look.scale).clamp(2.0, 5.0);
-                let cx = x0 as f32 + pill_w * 0.5;
-                let cy = y0 as f32 + pill_h * 0.5;
-                let bx = (pill_w * 0.5 - r).max(0.0);
-                let by = (pill_h * 0.5 - r).max(0.0);
-                for py in y0..y1.min(height) {
-                    let row_off = (py * width) as usize;
-                    let dy = (py as f32 + 0.5 - cy).abs() - by;
-                    let v = (py - y0) as f32 / pill_h.max(1.0);
-                    for px_x in x0..x1.min(width) {
-                        let dx = (px_x as f32 + 0.5 - cx).abs() - bx;
-                        let sd = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
-                        let cov = (0.5 - sd).clamp(0.0, 1.0);
-                        if cov <= 0.0 {
-                            continue;
-                        }
-                        let u = (px_x - x0) as f32 / pill_w.max(1.0);
-                        let local_x = (px_x - x0) as f32;
-                        let col = if local_x < accent_w {
-                            [110, 224, 255, (230.0 * cov).round() as u8]
-                        } else {
-                            // Subtle cyan -> indigo translucent pill body + rim highlight.
-                            let rim = (-sd.abs() * 1.4).exp();
-                            let top_hi = (1.0 - v * 2.4).clamp(0.0, 1.0);
-                            let base_a = (68.0 - 18.0 * u + 32.0 * rim + 20.0 * top_hi) * cov;
-                            let cr = (86.0 + 54.0 * u + 50.0 * rim).min(255.0) as u8;
-                            let cg = (176.0 - 28.0 * u + 55.0 * rim).min(255.0) as u8;
-                            let cb = 255u8;
-                            [cr, cg, cb, base_a.round().clamp(0.0, 255.0) as u8]
-                        };
-                        pixels[row_off + px_x as usize] = blend_over(pixels[row_off + px_x as usize], col);
-                    }
-                }
+                c.rounded_rect(
+                    pad_x as f32,
+                    y0 as f32,
+                    width.saturating_sub(pad_x * 2) as f32,
+                    y1.saturating_sub(y0) as f32,
+                    6.0 * s,
+                    Some([255, 255, 255, 26]),
+                    Some([255, 255, 255, 48]),
+                );
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 let left = px(look.margin);
-                let right = width.saturating_sub(left);
-                let span_w = right.saturating_sub(left).max(1) as f32;
-                for py in line..(line + one).min(height) {
-                    let row_off = (py * width) as usize;
-                    for px_x in left..right.min(width) {
-                        let u = (px_x - left) as f32 / span_w;
-                        let fade = (1.0 - (2.0 * u - 1.0).abs().powi(6)).clamp(0.2, 1.0);
-                        let a = (48.0 * fade).round() as u8;
-                        pixels[row_off + px_x as usize] = blend_over(pixels[row_off + px_x as usize], [216, 228, 255, a]);
-                    }
-                }
+                c.fill_rect(left, line, width.saturating_sub(left), line + one, [255, 255, 255, 22]);
             }
             Band::Bars(bars) => {
-                // Translucent baseline and vibrant frametime bars with crisp top sheen.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                blend_rect(&mut pixels, px(left), px(base), px(right), y1, [216, 228, 255, 58]);
+                c.fill_rect(px(left), px(base), px(right), y1, [255, 255, 255, 36]);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    let c = tone(tone_of);
+                    let col = match tone_of {
+                        Tone::Value => [216, 222, 234],
+                        Tone::Fixed => [228, 186, 122],
+                        other => tone(other),
+                    };
                     let (bx0, by0, bx1, by1) = (px(x), px(base - bar), px(x + 2), px(base));
-                    blend_rect(&mut pixels, bx0, by0, bx1, by1, [c[0], c[1], c[2], 228]);
-                    // Subtle luminous cap on top of each bar.
-                    let cap_y1 = (by0 + one).min(by1);
-                    blend_rect(
-                        &mut pixels,
-                        bx0,
-                        by0,
-                        bx1,
-                        cap_y1,
-                        [c[0].saturating_add(36), c[1].saturating_add(36), c[2].saturating_add(36), 250],
-                    );
+                    c.fill_rect(bx0, by0, bx1, by1, [col[0], col[1], col[2], 208]);
                     x += 3;
                 }
                 y += rh;
@@ -446,130 +1120,83 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (mtop, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(mtop + 1);
-                blend_rect(&mut pixels, left, mtop, right, bottom, [225, 235, 255, 34]);
+                c.fill_rect(left, mtop, right, bottom, [255, 255, 255, 24]);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    blend_rect(&mut pixels, along(at), mtop, along(next), bottom, [colour[0], colour[1], colour[2], 235]);
+                    c.fill_rect(along(at), mtop, along(next), bottom, [colour[0], colour[1], colour[2], 224]);
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    blend_rect(&mut pixels, x, y0, x + one, y1, [MARK[0], MARK[1], MARK[2], 245]);
+                    c.fill_rect(x, y0, x + one, y1, [MARK[0], MARK[1], MARK[2], 240]);
                 }
                 y += rh;
                 continue;
             }
             Band::Plain | Band::Head => {}
         }
-        // Glyphs sit in the middle of their row. In a head row the first
-        // span's are twice the size and the others stand on its baseline (a
-        // glyph's is 14 of its 18 rows down).
-        let head = row.band == Band::Head;
-        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
+
+        let is_title = row.band == Band::Title;
+        let is_head = row.band == Band::Head;
         for (n, span) in row.spans.iter().enumerate() {
-            let (big, at) = match (head, n) {
-                (true, 0) => (2, first),
-                (true, _) => (1, first + 14),
-                (false, _) => (1, first),
+            let big = if is_head && n == 0 { 2 } else { 1 };
+            let text_y = if is_head && n == 0 {
+                y + 2
+            } else if is_head {
+                y + rh.saturating_sub(18)
+            } else if is_title {
+                y + rh.saturating_sub(18) / 2
+            } else {
+                y + rh.saturating_sub(16) / 2
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            texts.push((u32::from(span.column), text_y, big, is_title || (is_head && n == 0), span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
-    let is_zh_tw = larp_core::i18n::language() == "zh-TW";
-    let shadow_dy = one;
-    for (column, top, big, text, colour) in texts {
-        let mut col = column;
-        for c in text.chars() {
-            let cw = larp_core::i18n::char_width(c) as u32 * big;
-            if col + cw > u32::from(panel.columns) {
-                break;
-            }
-            if c == ' ' {
-                col += cw;
-                continue;
-            }
-            if c.is_ascii() || font::own(c) {
-                let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
-                // The picture's pixels for one of the glyph's.
-                let k = look.scale * big as f32;
-                let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
-                for py in y0..y1 {
-                    let (v0, v1) = ((py - y0) as f32 / k, (py + 1 - y0) as f32 / k);
-                    for px_x in x0..x1 {
-                        let (u0, u1) = ((px_x - x0) as f32 / k, (px_x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
-                            }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            let sy = py + shadow_dy;
-                            if sy < height {
-                                let sat = (sy * width + px_x) as usize;
-                                let sa = (cover * 150.0).round().clamp(0.0, 255.0) as u8;
-                                pixels[sat] = blend_over(pixels[sat], [6, 8, 16, sa]);
-                            }
-                            let at = (py * width + px_x) as usize;
-                            let fa = (cover * 255.0).round().clamp(0.0, 255.0) as u8;
-                            pixels[at] = blend_over(pixels[at], [colour[0], colour[1], colour[2], fa]);
-                        }
-                    }
-                }
-            } else {
-                let left = look.margin + col * CELL_W;
-                let (x0, y0) = (px(left), px(top));
-                let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
-                    let x1 = (x0 + cell_w_px).min(width);
-                    let y1 = (y0 + cell_h_px).min(height);
-                    for py in y0..y1 {
-                        let my = (py - y0) as usize;
-                        for px_x in x0..x1 {
-                            let mx = (px_x - x0) as usize;
-                            let alpha = mask[my * cell_w_px as usize + mx];
-                            if alpha > 0 {
-                                let sy = py + shadow_dy;
-                                if sy < height {
-                                    let sat = (sy * width + px_x) as usize;
-                                    let sa = ((u32::from(alpha) * 150) / 255) as u8;
-                                    pixels[sat] = blend_over(pixels[sat], [6, 8, 16, sa]);
-                                }
-                                let at = (py * width + px_x) as usize;
-                                pixels[at] = blend_over(pixels[at], [colour[0], colour[1], colour[2], alpha]);
-                            }
-                        }
-                    }
-                }
-            }
-            col += cw;
+
+    let right_edge = width.saturating_sub(px(look.margin));
+    for (column, ty, big, semibold, text, colour) in texts {
+        if text.is_empty() {
+            continue;
+        }
+        let style = if big >= 2 || semibold {
+            TextStyle::UiSemiBold
+        } else {
+            TextStyle::MonoRegular
+        };
+        let font_h = if big >= 2 {
+            (32.0 * s).round().max(18.0) as u32
+        } else if semibold {
+            (15.5 * s).round().max(11.0) as u32
+        } else {
+            (14.5 * s).round().max(10.0) as u32
+        };
+        let x_px = px(look.margin + column * CELL_W) as i32;
+        let y_px = px(ty) as i32;
+        // Spans placed past column 10 are right-aligned telemetry figures in F9:
+        // align cleanly to the panel's right margin so tabular figures line up perfectly.
+        let end_col = column + larp_core::i18n::display_width(text) as u32;
+        if column > 4 && end_col >= u32::from(panel.columns).saturating_sub(1) {
+            c.draw_text_right(text, right_edge as i32, y_px, px(look.margin) as i32, font_h, style, colour, 0.96, trad);
+        } else {
+            c.draw_text(text, x_px, y_px, right_edge, font_h, style, colour, 0.96, trad);
         }
     }
-    Picture {
-        width,
-        height,
-        pixels,
-    }
+
+    c.into_picture()
 }
 
-/// How a back buffer's texel is laid out (used by the opaque fallback path).
+// ---------------------------------------------------------------------------
+// Pixel Encoders
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
     Rgba8,
     Bgra8,
     Rgb10a2,
-    /// Four half floats; the colours are made linear.
     Rgba16f,
 }
 
@@ -579,7 +1206,6 @@ impl Texel {
     }
 }
 
-/// An f32 in [0, 1] as an IEEE half (normal values and zero only).
 fn half(v: f32) -> u16 {
     if v <= 0.0 {
         return 0;
@@ -592,56 +1218,32 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
-/// Writes `picture` into `to` as straight `R8G8B8A8_UNORM` for the GPU
-/// glassmorphism compositor.
-///
-/// # Safety
-/// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
-/// at least `picture.width * 4`.
+/// Writes `picture` into `to` as straight `R8G8B8A8_UNORM` for the GPU glass shader.
 unsafe fn encode_rgba8(picture: &Picture, to: *mut u8, pitch: usize) {
     let w = picture.width as usize;
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * w..(y + 1) * w];
-        // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        // SAFETY: `[u8; 4]` has alignment 1 and size 4; row fits within `pitch`.
         unsafe { std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), out, w * 4) };
     }
 }
 
-/// Fallback opaque encoder: composites `picture` over [`FALLBACK_BG`] and
-/// writes into `to`, rows `pitch` bytes apart, as `texel`s.
-///
-/// # Safety
-/// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
-/// at least `picture.width * texel.bytes()`.
+/// Fallback opaque encoder over [`FALLBACK_BG`].
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     };
     let bg = [FALLBACK_BG[0], FALLBACK_BG[1], FALLBACK_BG[2], 255];
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
-        // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
         for (x, &rgba) in row.iter().enumerate() {
             let [r, g, b, _] = blend_over(bg, rgba);
-            // SAFETY: as above; `x` is below the width.
             unsafe {
                 match texel {
-                    Texel::Rgba8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
+                    Texel::Rgba8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]),
+                    Texel::Bgra8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
@@ -657,31 +1259,21 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
-            return None;
-        }
-        (*number, panel.clone())
-    };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+fn fetch_content(place: Place, drawn: u64) -> Option<(u64, Content)> {
+    let slot = SLOTS[place as usize].content.lock().unwrap_or_else(|e| e.into_inner());
+    let (number, content) = slot.as_ref()?;
+    if *number == drawn {
+        return None;
+    }
+    Some((*number, content.clone()))
 }
 
 pub(crate) use copy::{PreparedPanels, prepare, record};
 
-/// GPU-accelerated 3D Glassmorphism compositor for overlay panels:
-/// samples the live backbuffer behind each panel, applies a two-ring frosted
-/// backdrop blur inside an anti-aliased rounded SDF box, layers a dark
-/// translucent glass surface with iridescent cyan–violet–amber rim border,
-/// inner glow, specular bevel, and soft outer drop shadow, and composites the
-/// sharp 1:1 RGBA UI layer on top.
+// ---------------------------------------------------------------------------
+// 4. D3D12 Monochrome Frosted Glass Compositor (Zero RGB, Silky 3-Ring Blur)
+// ---------------------------------------------------------------------------
+
 mod glass {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -690,8 +1282,8 @@ mod glass {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    /// Padding (in pixels) around each panel for soft drop shadow & outer halo.
-    pub(super) const PAD: u32 = 24;
+    /// Padding (in pixels) around each panel for soft neutral drop shadow.
+    pub(super) const PAD: u32 = 28;
 
     pub(super) const SOURCE: &str = r#"
 Texture2D<float4> backdrop : register(t0);
@@ -786,30 +1378,34 @@ float3 sample_bg(float2 px) {
     return to_display(backdrop.SampleLevel(linear_clamp, clamped / float2(bg_w, bg_h), 0.0).rgb);
 }
 
+// Silky 3-ring 33-tap frosted Gaussian blur.
 float3 frosted_blur(float2 px, float r) {
-    float3 acc = sample_bg(px) * 0.16;
-    float wsum = 0.16;
-    // Ring 1: 8 taps at 0.45 * r
-    float r1 = r * 0.45;
+    float3 acc = sample_bg(px) * 0.14;
+    float wsum = 0.14;
+    float r1 = r * 0.36;
     [unroll]
     for (int i = 0; i < 8; ++i) {
-        float a = float(i) * 0.78539816 + 0.25;
-        float2 off = float2(cos(a), sin(a)) * r1;
-        acc += sample_bg(px + off) * 0.055;
+        float a = float(i) * 0.78539816 + 0.20;
+        acc += sample_bg(px + float2(cos(a), sin(a)) * r1) * 0.055;
         wsum += 0.055;
     }
-    // Ring 2: 16 taps at 1.0 * r
+    float r2 = r * 0.72;
     [unroll]
-    for (int j = 0; j < 16; ++j) {
-        float a = float(j) * 0.39269908 + 0.11;
-        float2 off = float2(cos(a), sin(a)) * r;
-        acc += sample_bg(px + off) * 0.025;
-        wsum += 0.025;
+    for (int j = 0; j < 12; ++j) {
+        float a = float(j) * 0.52359878 + 0.11;
+        acc += sample_bg(px + float2(cos(a), sin(a)) * r2) * 0.026;
+        wsum += 0.026;
+    }
+    [unroll]
+    for (int k = 0; k < 12; ++k) {
+        float a = float(k) * 0.52359878 + 0.37;
+        acc += sample_bg(px + float2(cos(a), sin(a)) * r) * 0.011;
+        wsum += 0.011;
     }
     float3 blurred = acc / wsum;
-    // Gentle vibrancy boost so scene colors glow softly through dark frosted glass.
+    // Slight natural saturation polish so warm/cool world light softly tints the frosted glass.
     float lum = dot(blurred, float3(0.2126, 0.7152, 0.0722));
-    return saturate(lerp(float3(lum, lum, lum), blurred, 1.16));
+    return saturate(lerp(float3(lum, lum, lum), blurred, 1.06));
 }
 
 float hash12(float2 p) {
@@ -824,44 +1420,33 @@ float4 texel(Corner c) : SV_Target {
     float2 center = float2(pad_l, pad_t) + half_size;
     float2 rel = p_local - center;
     float d = sdRoundedBox(rel, half_size, radius);
-    float inside = smoothstep(0.75, -0.75, d);
+    float inside = smoothstep(0.65, -0.65, d);
 
     float3 sharp_bg = sample_bg(p_local);
     bool compact = (flags & 4u) != 0u;
-
-    // 4-corner iridescent prism gradient inspired by 3D glass cards:
-    // top-left ice cyan -> top-right electric violet -> bottom-left periwinkle -> bottom-right warm amber.
     float2 u = saturate((rel + half_size) / max(float2(panel_w, panel_h), float2(1.0, 1.0)));
-    float3 c_tl = float3(0.28, 0.85, 1.00);
-    float3 c_tr = float3(0.74, 0.42, 1.00);
-    float3 c_bl = float3(0.38, 0.58, 1.00);
-    float3 c_br = float3(1.00, 0.60, 0.34);
-    float3 irid = lerp(lerp(c_tl, c_tr, u.x), lerp(c_bl, c_br, u.x), u.y);
 
-    // Soft floating drop shadow & subtle outer iridescent halo outside the glass card.
-    float sh_off = compact ? 5.0 : 7.0;
+    // Clean, neutral black floating drop shadow outside the glass card (zero colored glow).
+    float sh_off = compact ? 6.0 : 10.0;
     float d_sh = sdRoundedBox(rel - float2(0.0, sh_off), half_size, radius);
-    float shadow = exp(-max(d_sh, 0.0) * (compact ? 0.15 : 0.115)) * (compact ? 0.36 : 0.44) * (1.0 - inside);
-    float outer_halo = exp(-max(d, 0.0) / (compact ? 4.5 : 6.0)) * (compact ? 0.14 : 0.18) * (1.0 - inside);
-    float3 out_col = sharp_bg * (1.0 - shadow) + irid * outer_halo;
+    float shadow = exp(-max(d_sh, 0.0) * (compact ? 0.13 : 0.092)) * (compact ? 0.36 : 0.46) * (1.0 - inside);
+    float3 out_col = sharp_bg * (1.0 - shadow);
 
     if (inside > 0.001) {
         float3 blurred = frosted_blur(p_local, blur_radius);
 
-        // Dark frosted obsidian tint with subtle diagonal glass sheen.
-        float3 glass_tint = lerp(float3(0.052, 0.066, 0.114), float3(0.036, 0.042, 0.074), u.y);
-        float tint_amt = compact ? 0.68 : 0.72;
-        float sheen = pow(saturate(1.0 - (u.x * 0.55 + u.y * 0.78)), 2.2) * 0.11;
-        float3 surface = lerp(blurred, glass_tint, tint_amt) + sheen;
+        // Luxury smoked charcoal frosted glass tint (neutral monochrome, zero neon hue).
+        float3 glass_tint = lerp(float3(0.095, 0.098, 0.108), float3(0.066, 0.068, 0.076), u.y);
+        float tint_amt = compact ? 0.64 : 0.58;
+        float top_sheen = pow(saturate(1.0 - u.y * 1.15), 2.6) * 0.045;
+        float3 surface = lerp(blurred, glass_tint, tint_amt) + top_sheen;
 
-        // Inner glow & 3D glass bevel catch-light along the rounded perimeter.
+        // Subtle monochrome inner frost edge reflection (pure white, understated).
         float inner_dist = max(-d, 0.0);
-        float inner_glow = exp(-inner_dist / (compact ? 11.0 : 15.0)) * (compact ? 0.20 : 0.24);
-        float top_bevel = exp(-inner_dist / 3.5) * saturate(1.0 - u.y * 1.45) * 0.16;
-        surface += lerp(float3(1.0, 1.0, 1.0), irid, 0.62) * inner_glow
-                 + float3(0.88, 0.96, 1.0) * top_bevel;
+        float inner_rim = exp(-inner_dist / 3.5) * (0.035 + 0.055 * saturate(1.0 - u.y * 1.35));
+        surface += float3(1.0, 1.0, 1.0) * inner_rim;
 
-        // Composite sharp 1:1 foreground UI (text, bars, meters, header, selection pill).
+        // Composite crisp 1:1 RGBA UI layer (TrueType text, sidebar, cards, toggles).
         float2 q = p_local - float2(pad_l, pad_t);
         if (q.x >= 0.0 && q.y >= 0.0 && q.x < panel_w && q.y < panel_h) {
             float4 fg = panel_tex.Load(int3(int(q.x), int(q.y), 0));
@@ -871,15 +1456,12 @@ float4 texel(Corner c) : SV_Target {
         out_col = lerp(out_col, surface, inside);
     }
 
-    // Crisp luminous 3D glass rim border with corner catch-lights.
-    float rim_mask = exp(-(d * d) / 1.55);
-    float catch_tl = pow(saturate(1.0 - length(u - float2(0.10, 0.08))), 1.6);
-    float catch_br = pow(saturate(1.0 - length(u - float2(0.90, 0.92))), 1.6);
-    float rim_alpha = saturate(rim_mask * (0.58 + 0.30 * catch_tl + 0.24 * catch_br));
-    float3 rim_col = lerp(irid, float3(1.0, 1.0, 1.0), 0.36);
-    out_col = lerp(out_col, rim_col, rim_alpha);
+    // Crisp 1px architectural monochrome glass hairline border (no RGB).
+    float rim_mask = exp(-(d * d) / 0.85);
+    float rim_alpha = saturate(rim_mask * (0.16 + 0.12 * saturate(1.0 - u.y * 1.25)));
+    out_col = lerp(out_col, float3(0.96, 0.97, 1.0), rim_alpha);
 
-    // Subtle 8-bit micro-dither to eliminate banding across smooth glass gradients.
+    // Micro-dither to prevent 8-bit banding.
     out_col += (hash12(p_local) - 0.5) / 255.0;
 
     return float4(from_display(out_col), 1.0);
@@ -922,9 +1504,7 @@ float4 texel(Corner c) : SV_Target {
         scratch_next: AtomicU32,
     }
 
-    // SAFETY: D3D12 objects are free-threaded; mutable scratch slots & PSO cache are mutex-guarded.
     unsafe impl Send for GlassPass {}
-    // SAFETY: as above.
     unsafe impl Sync for GlassPass {}
 
     pub(super) fn enabled() -> bool {
@@ -968,7 +1548,6 @@ float4 texel(Corner c) : SV_Target {
             ..Default::default()
         };
         let mut resource: Option<ID3D12Resource> = None;
-        // SAFETY: plain default-heap texture creation in COMMON initial state.
         unsafe {
             device.CreateCommittedResource(
                 &heap,
@@ -1033,7 +1612,6 @@ float4 texel(Corner c) : SV_Target {
                 pStaticSamplers: &sampler,
                 Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
             };
-            // SAFETY: descriptors, root signature, and heap queries on a live device.
             unsafe {
                 let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
                 D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
@@ -1103,7 +1681,6 @@ float4 texel(Corner c) : SV_Target {
             };
             let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
             targets[0] = format;
-            // SAFETY: descriptors point to live data through the call.
             unsafe {
                 let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&self.root),
@@ -1127,7 +1704,6 @@ float4 texel(Corner c) : SV_Target {
             }
         }
 
-        /// Draws one glassmorphism panel over `back` (which enters and exits in `COPY_DEST`).
         #[allow(clippy::too_many_arguments)]
         pub(super) fn draw(
             &self,
@@ -1149,7 +1725,7 @@ float4 texel(Corner c) : SV_Target {
             if pw == 0 || ph == 0 || px + pw > back_size[0] || py + ph > back_size[1] {
                 return false;
             }
-            let pad = ((PAD as f32 * scale.clamp(0.75, 2.0)).round() as u32).clamp(16, 40);
+            let pad = ((PAD as f32 * scale.clamp(0.75, 2.0)).round() as u32).clamp(18, 44);
             let rx = px.saturating_sub(pad);
             let ry = py.saturating_sub(pad);
             let rx1 = (px + pw + pad).min(back_size[0]);
@@ -1215,14 +1791,14 @@ float4 texel(Corner c) : SV_Target {
             };
 
             let radius = if compact {
-                (14.0 * scale).clamp(10.0, 22.0)
+                (12.0 * scale).clamp(9.0, 18.0)
             } else {
-                (18.0 * scale).clamp(12.0, 26.0)
+                (14.0 * scale).clamp(11.0, 22.0)
             };
             let blur_radius = if compact {
-                (12.0 * scale).clamp(8.0, 18.0)
+                (16.0 * scale).clamp(12.0, 24.0)
             } else {
-                (15.0 * scale).clamp(10.0, 22.0)
+                (22.0 * scale).clamp(16.0, 32.0)
             };
             let hdr_pq = back_format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
             let fp16 = back_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1242,8 +1818,6 @@ float4 texel(Corner c) : SV_Target {
                 flags,
             ];
 
-            // SAFETY: open direct command list; live swapchain backbuffer (in COPY_DEST),
-            // live scratch textures (starting & ending in COMMON), and our own descriptor rings.
             unsafe {
                 list.ResourceBarrier(&[
                     crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1343,40 +1917,36 @@ float4 texel(Corner c) : SV_Target {
     }
 }
 
-/// The copy/composite of drawn panels into the back buffer (D3D12).
+// ---------------------------------------------------------------------------
+// 5. Panel Preparation & Recording
+// ---------------------------------------------------------------------------
+
 mod copy {
     use std::sync::Mutex;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, encode_rgba8, glass, picture, scale, size};
+    use super::{
+        Content, Look, PLACES, Place, SLOTS, Texel, encode, encode_rgba8, fetch_content, glass, menu_scale,
+        raster_grid, raster_menu, raster_toast, scale_grid, size,
+    };
 
-    /// A place's drawn panel: an upload buffer laid out as a texture (RGBA8 for
-    /// glassmorphism, or back-buffer format for opaque fallback), for one output,
-    /// and the number of the panel in it.
     struct Drawn {
         output: (u32, u32, i32, bool),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
-        /// How far the picture stands in from the output's edges (corner/top panels).
         inset: u32,
-        /// Panel scale factor for proportional glass corner radius & blur.
         scale: f32,
     }
 
-    /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 18;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text.
     fn corner_scale(back_height: u32) -> f32 {
-        const AT_96_DPI: f32 = 0.75;
+        const AT_96_DPI: f32 = 0.875;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.625, 4.0)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -1391,7 +1961,6 @@ mod copy {
         glass_mode: bool,
     }
 
-    /// Panels for one output, with their immutable upload buffers kept alive.
     #[derive(Clone)]
     pub(crate) struct PreparedPanels {
         panels: Vec<PanelCopy>,
@@ -1413,12 +1982,9 @@ mod copy {
     }
 
     impl PreparedPanels {
-        /// Records the panels into `back` (which enters and exits in `COPY_DEST`).
-        /// Keep this snapshot until the list has run.
         pub(crate) fn record(&self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
             let gp = glass::pass(&host.device);
             let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(back) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
@@ -1443,13 +2009,11 @@ mod copy {
                 }
                 if !panel.glass_mode {
                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                        // SAFETY: as above.
                         pResource: unsafe { std::mem::transmute_copy(&panel.buffer) },
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: panel.footprint },
                     };
                     let [x, y] = panel.offset;
-                    // SAFETY: an open list and a copy destination matching the prepared output.
                     unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
                 }
             }
@@ -1466,8 +2030,6 @@ mod copy {
         })
     }
 
-    /// Prepares and records the panels into the output in copy-destination
-    /// state. The caller keeps the snapshot until the list has run.
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1481,7 +2043,6 @@ mod copy {
         Some(panels)
     }
 
-    /// Reuses the uploads for panels whose content and output are unchanged.
     pub(crate) fn prepare(
         host: &crate::host::Host,
         format: DXGI_FORMAT,
@@ -1502,7 +2063,6 @@ mod copy {
         })
     }
 
-    /// [`prepare`] for the panel at `place`.
     fn prepare_one(
         host: &crate::host::Host,
         format: DXGI_FORMAT,
@@ -1524,22 +2084,44 @@ mod copy {
             inset: 0,
             scale: 1.0,
         });
-        let look_of = |panel: &Panel| match place {
-            Place::Middle => {
-                let s = scale(panel, width, height);
-                (s > 0).then(|| {
-                    let mut look = Look::menu(s);
-                    look.border = !use_glass;
-                    look
-                })
-            }
-            Place::Corner | Place::Top => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
-        };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if let Some((number, content)) = fetch_content(place, d.number) {
+            let (picture, scale_used, inset_px) = match content {
+                Content::Menu(view) => {
+                    let s = menu_scale(width, height)?;
+                    (raster_menu(&view, s), s, 0)
+                }
+                Content::Toast(view) => {
+                    let s = (height as f32 / 1080.0).clamp(0.85, 2.0);
+                    let pic = raster_toast(&view, s);
+                    if pic.width + 32 > width || pic.height + 32 > height {
+                        return None;
+                    }
+                    (pic, s, (20.0 * s).round() as u32)
+                }
+                Content::Grid(panel) => {
+                    let look = match place {
+                        Place::Middle => {
+                            let s = scale_grid(&panel, width, height);
+                            if s == 0 {
+                                return None;
+                            }
+                            let mut l = Look::menu(s);
+                            l.border = !use_glass;
+                            l
+                        }
+                        Place::Corner | Place::Top => {
+                            let l = Look::corner(corner_scale(height));
+                            let (w, h) = size(&panel, &l);
+                            if l.px(w + 2 * CORNER_INSET) > width || l.px(h + 2 * CORNER_INSET) > height {
+                                return None;
+                            }
+                            l
+                        }
+                    };
+                    let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+                    (raster_grid(&panel, look), look.scale, inset)
+                }
+            };
             let (upload_format, bpp) = if use_glass {
                 (DXGI_FORMAT_R8G8B8A8_UNORM, 4u64)
             } else {
@@ -1559,8 +2141,6 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
             unsafe {
                 if use_glass {
                     encode_rgba8(&picture, data, pitch as usize);
@@ -1570,8 +2150,8 @@ mod copy {
             }
             d.buffer = Some((resource, footprint));
             d.number = number;
-            d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.scale = look.scale;
+            d.inset = inset_px;
+            d.scale = scale_used;
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1609,24 +2189,70 @@ mod tests {
     }
 
     #[test]
-    fn raster_preserves_transparent_background_for_glass() {
-        let panel = Panel {
-            columns: 24,
-            rows: vec![
-                Row {
-                    band: Band::Title,
-                    spans: vec![Span { column: 1, text: "Aetos".into(), tone: Tone::Heading }],
+    fn menu_toast_and_grid_rasterize_cleanly() {
+        let menu = MenuView {
+            brand: "AETOS".into(),
+            version: "aetos-1.0".into(),
+            tabs: vec![
+                MenuTab { name: "Picture".into(), subtitle: "Display & upscaler".into(), icon: MenuIcon::Picture, active: true },
+                MenuTab { name: "Untested".into(), subtitle: "Engine flags".into(), icon: MenuIcon::Untested, active: false },
+                MenuTab { name: "Discord".into(), subtitle: "Rich Presence".into(), icon: MenuIcon::Discord, active: false },
+            ],
+            page_title: "Picture".into(),
+            page_about: "Read in the title's code.".into(),
+            counter: "1 / 22".into(),
+            items: vec![
+                MenuItem {
+                    label: "Borderless fullscreen".into(),
+                    value: "on".into(),
+                    value_tone: Tone::Value,
+                    when: "now".into(),
+                    when_tone: Tone::Now,
+                    selected: true,
+                    editing: false,
+                    is_toggle: Some(true),
                 },
-                Row {
-                    band: Band::Plain,
-                    spans: vec![Span { column: 1, text: "60 fps".into(), tone: Tone::Value }],
+                MenuItem {
+                    label: "Upscaler mode".into(),
+                    value: "balanced".into(),
+                    value_tone: Tone::Value,
+                    when: "now, resets".into(),
+                    when_tone: Tone::Now,
+                    selected: false,
+                    editing: false,
+                    is_toggle: None,
                 },
             ],
+            scroll_top: 0,
+            scroll_visible: 11,
+            scroll_total: 22,
+            about: "Display language for the menu, performance overlay and advisor.".into(),
+            effect: "Takes effect at once.".into(),
+            effect_tone: Tone::Now,
+            note: String::new(),
+            hints: "Up/Down move   Left/Right page   Enter change   Esc close   F10 hide".into(),
         };
-        let pic = raster(&panel, Look::corner(1.0));
-        assert!(pic.width > 0 && pic.height > 0);
-        // Bottom margin pixel must remain transparent so the GPU frosted glass shows through.
-        let bottom_corner = pic.pixels[(pic.height as usize - 1) * pic.width as usize];
+        let pic = raster_menu(&menu, 1.0);
+        assert_eq!((pic.width, pic.height), (940, 610));
+
+        let toast = ToastView {
+            icon: ToastIcon::Camera,
+            title: "Screenshot saved".into(),
+            subtitle: "screenshots\\GTA VI 2026-12-09.png".into(),
+        };
+        let tpic = raster_toast(&toast, 1.0);
+        assert!(tpic.width >= 240 && tpic.height >= 44);
+
+        let panel = Panel {
+            columns: 36,
+            rows: vec![
+                Row { band: Band::Title, spans: vec![Span { column: 0, text: "AETOS".into(), tone: Tone::Heading }] },
+                Row { band: Band::Plain, spans: vec![Span { column: 0, text: "60 fps".into(), tone: Tone::Value }] },
+            ],
+        };
+        let gpic = raster_grid(&panel, Look::corner(1.0));
+        assert!(gpic.width > 0 && gpic.height > 0);
+        let bottom_corner = gpic.pixels[(gpic.height as usize - 1) * gpic.width as usize];
         assert_eq!(bottom_corner[3], 0);
     }
 }

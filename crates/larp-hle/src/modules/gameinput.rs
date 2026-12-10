@@ -315,11 +315,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
+    const F10: u8 = 0x79;
     const F12: u8 = 0x7B;
     // Virtual keys: F10, F7, F12, the arrows, Enter, Escape, Tab, Page Up,
     // Page Down, - and = (and the keypad's), Delete.
     const KEYS: [(u8, u32); 17] = [
-        (0x79, menu::TOGGLE),
+        (F10, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (F12, menu::SCREENSHOT),
         (0xBD, menu::VALUE_PREV),
@@ -400,7 +401,9 @@ fn menu_input(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    keys.retain(|k| k.virtual_key != F12);
+    // Never forward F10 (settings menu) or F12 (Aetos screenshot) to the title
+    // so the title's own dev screenshot binding on F10 cannot fire.
+    keys.retain(|k| k.virtual_key != F12 && k.virtual_key != F10);
     if menu::input(held, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {

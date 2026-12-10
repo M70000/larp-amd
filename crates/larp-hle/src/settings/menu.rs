@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, MenuIcon, MenuItem, MenuTab, MenuView, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
 
@@ -45,16 +45,8 @@ const REPEATS: u32 = DIRECTIONS | VALUE_PREV | VALUE_NEXT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+const VISIBLE: usize = 11;
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -321,72 +313,6 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
 }
 
-/// Words / characters of `text` in lines of at most `width` display columns.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut col = 0usize;
-    let mut is_first_word = true;
-    for word in text.split_whitespace() {
-        let word_w = larp_core::i18n::display_width(word);
-        let need_space = usize::from(!is_first_word && col > 0);
-        if col > 0 && col + need_space + word_w <= width {
-            let line = lines.last_mut().expect("one line at least");
-            if need_space > 0 {
-                line.push(' ');
-                col += 1;
-            }
-            line.push_str(word);
-            col += word_w;
-        } else if word_w <= width {
-            if col > 0 {
-                lines.push(String::new());
-            }
-            let line = lines.last_mut().expect("one line at least");
-            line.push_str(word);
-            col = word_w;
-        } else {
-            // Long CJK run or unspaced token: break on char boundaries by display width.
-            if col > 0 && need_space > 0 {
-                let first_cw = word.chars().next().map_or(1, larp_core::i18n::char_width);
-                if col + 1 + first_cw <= width {
-                    lines.last_mut().expect("one line at least").push(' ');
-                    col += 1;
-                } else {
-                    lines.push(String::new());
-                    col = 0;
-                }
-            }
-            for ch in word.chars() {
-                let cw = larp_core::i18n::char_width(ch);
-                if col > 0 && col + cw > width {
-                    lines.push(String::new());
-                    col = 0;
-                }
-                lines.last_mut().expect("one line at least").push(ch);
-                col += cw;
-            }
-        }
-        is_first_word = false;
-    }
-    lines
-}
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
-}
-
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-fn rule() -> Row {
-    row(Band::Rule, Vec::new())
-}
-
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => (larp_core::i18n::text("menu.when.now"), Tone::Now),
@@ -405,98 +331,103 @@ fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The panel for the menu as it stands, shown from the next present.
+/// Detects whether an option is a plain on/off toggle and returns its current bool state.
+fn toggle_state(opt: &super::Opt, pick_val: Pick) -> Option<bool> {
+    if opt.env.is_some() || opt.def.choices.len() != 2 {
+        return None;
+    }
+    let c0 = opt.def.choices[0].text;
+    let c1 = opt.def.choices[1].text;
+    let is_switch = (c0 == "off" && c1 == "on") || (c0 == "on" && c1 == "off");
+    if !is_switch {
+        return None;
+    }
+    let idx = pick_val?;
+    Some(opt.def.choices.get(idx)?.text == "on")
+}
+
+/// The redesigned two-column frosted-glass F10 menu, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![
-        span(1, "AETOS", Tone::Value),
-        span(7, "/", Tone::Dim),
-        span(9, larp_core::i18n::text("menu.title"), Tone::Heading),
+
+    let tab_specs = [
+        (larp_core::i18n::text("menu.page.picture"), "Display, upscaler & FG", MenuIcon::Picture),
+        (larp_core::i18n::text("menu.page.untested"), "Engine & experimental", MenuIcon::Untested),
+        (larp_core::i18n::text("menu.page.discord"), "Rich Presence profile", MenuIcon::Discord),
     ];
-    let page_names = [
-        larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::text("menu.page.untested"),
-        larp_core::i18n::text("menu.page.discord"),
-    ];
-    let tabs_width: u16 = page_names
+    let tabs: Vec<MenuTab> = tab_specs
         .iter()
-        .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
+        .enumerate()
+        .map(|(i, &(name, subtitle, icon))| MenuTab {
+            name: name.to_owned(),
+            subtitle: subtitle.to_owned(),
+            icon,
+            active: i == page,
+        })
+        .collect();
+
+    let page_title = tab_specs[page].0.to_owned();
+    let page_about = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
         Page::Discord => larp_core::i18n::text("menu.page_about.discord"),
-    };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
+    }
+    .to_owned();
+
+    let mut items = Vec::with_capacity(VISIBLE);
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
+            break;
         };
         let opt = &s.opts[o];
         let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.env"), Tone::Fixed));
-            }
+        let editing = s.menu.edit.is_some() && selected;
+        let (value, value_tone, when, when_tone, is_toggle) = match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            (Some((text, _)), _) => (
+                text.clone(),
+                Tone::Fixed,
+                larp_core::i18n::text("menu.when.env").to_owned(),
+                Tone::Fixed,
+                None,
+            ),
             (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
-                ));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                (
+                    format!("< {} >", opt.display_text(pick(e))),
+                    Tone::Heading,
+                    w.to_owned(),
+                    t,
+                    None,
+                )
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                (
+                    opt.display_text(opt.wanted),
+                    Tone::Value,
+                    w.to_owned(),
+                    t,
+                    toggle_state(opt, opt.wanted),
+                )
             }
-        }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
+        };
+        items.push(MenuItem {
+            label: setting_label(opt.def).to_owned(),
+            value,
+            value_tone,
+            when,
+            when_tone,
+            selected,
+            editing,
+            is_toggle,
+        });
     }
-    rows.push(rule());
+
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
+    let about = selected.map_or_else(String::new, |o| setting_about(o.def).to_owned());
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
@@ -521,30 +452,28 @@ fn show(s: &State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    let mut note = s.menu.note.clone().unwrap_or(state_line);
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                larp_core::i18n::text("menu.status.no_hooks"),
-                Tone::Fixed,
-            )],
-        );
+        note = larp_core::i18n::text("menu.status.no_hooks").to_owned();
     }
-    rows.push(rule());
-    let hints = larp_core::i18n::text(hints_key(s.menu.pad, s.menu.playstation, s.menu.edit.is_some()));
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
+    let hints = larp_core::i18n::text(hints_key(s.menu.pad, s.menu.playstation, s.menu.edit.is_some())).to_owned();
+
+    overlay::show_menu(MenuView {
+        brand: "AETOS".to_owned(),
+        version: overlay::version().to_owned(),
+        tabs,
+        page_title,
+        page_about,
+        counter: format!("{} / {}", at + 1, list.len()),
+        items,
+        scroll_top: top,
+        scroll_visible: VISIBLE,
+        scroll_total: list.len(),
+        about,
+        effect,
+        effect_tone,
+        note,
+        hints,
     });
 }
 
@@ -567,7 +496,7 @@ mod tests {
         assert_eq!(hints_key(true, true, false), "menu.hints.ps_browse");
         assert_eq!(hints_key(false, true, true), "menu.hints.edit");
         for key in ["menu.hints.pad_browse", "menu.hints.pad_edit", "menu.hints.ps_browse", "menu.hints.ps_edit"] {
-            assert!(larp_core::i18n::display_width(larp_core::i18n::text(key)) <= (COLUMNS - 2) as usize, "{key}");
+            assert!(larp_core::i18n::display_width(larp_core::i18n::text(key)) <= 74, "{key}");
         }
     }
 }

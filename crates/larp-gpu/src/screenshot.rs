@@ -101,7 +101,12 @@ pub(crate) fn save(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
     let f = footprint.Footprint;
     let Some(kind) = pixels(f.Format) else {
         tracing::warn!(format = f.Format.0, "screenshot: not saved; the picture is not 8- or 10-bit colour (HDR?)");
-        note("Screenshot not saved: HDR output is not supported".into());
+        toast(
+            crate::overlay::ToastIcon::Camera,
+            "Screenshot unavailable".into(),
+            "HDR output format is not supported".into(),
+            std::time::Duration::from_millis(2800),
+        );
         return;
     };
     let mut data = std::ptr::null_mut();
@@ -127,17 +132,39 @@ pub(crate) fn save(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
             Ok(()) => {
                 tracing::info!(path = %path.display(), "screenshot: saved");
                 let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                note(format!("Screenshot saved: screenshots\\{shown}"));
+                toast(
+                    crate::overlay::ToastIcon::Camera,
+                    "Screenshot saved".into(),
+                    format!("screenshots\\{shown}"),
+                    std::time::Duration::from_millis(2800),
+                );
             }
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "screenshot: not saved");
-                note(format!("Screenshot not saved: {e}"));
+                toast(
+                    crate::overlay::ToastIcon::Camera,
+                    "Screenshot failed".into(),
+                    format!("{e}"),
+                    std::time::Duration::from_millis(2800),
+                );
             }
         }
     };
     if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(write) {
         tracing::warn!(error = %e, "screenshot: not saved; no thread for it");
     }
+}
+
+/// Shows a themed frosted-glass toast notification at top-center for `long`.
+pub fn toast(icon: crate::overlay::ToastIcon, title: String, subtitle: String, long: std::time::Duration) {
+    let number = NOTE.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::overlay::show_toast(crate::overlay::ToastView { icon, title, subtitle });
+    let _ = std::thread::Builder::new().name("aetos note".into()).spawn(move || {
+        std::thread::sleep(long);
+        if NOTE.load(Ordering::Acquire) == number {
+            crate::overlay::hide_top();
+        }
+    });
 }
 
 /// Shows `text` at the top of the screen for a few seconds.
@@ -147,19 +174,7 @@ pub fn note(text: String) {
 
 /// Shows `text` at the top of the screen for `long`.
 pub fn note_for(text: String, long: std::time::Duration) {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    let number = NOTE.fetch_add(1, Ordering::AcqRel) + 1;
-    let columns = (text.chars().count() as u16).saturating_add(2).max(20);
-    crate::overlay::show_at_top(Panel {
-        columns,
-        rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 1, text, tone: Tone::Value }] }],
-    });
-    let _ = std::thread::Builder::new().name("larp note".into()).spawn(move || {
-        std::thread::sleep(long);
-        if NOTE.load(Ordering::Acquire) == number {
-            crate::overlay::hide_top();
-        }
-    });
+    toast(crate::overlay::ToastIcon::Info, "Aetos".into(), text, long);
 }
 
 #[cfg(test)]
