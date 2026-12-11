@@ -19,6 +19,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
+mod pacer;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
@@ -238,7 +240,9 @@ pub fn status_line() -> String {
     let unlocked = UNLOCKED.load(Relaxed);
     let mut line = match status() {
         Some((v, shown)) => {
-            if unlocked {
+            if unlocked && pacer::active() {
+                format!("Intel XeSS {v} {shown}x active (XeMFG up to {most}x, flip-queue paced).")
+            } else if unlocked {
                 format!("Intel XeSS {v} {shown}x active (XeMFG unlocked up to {most}x).")
             } else {
                 format!("Intel XeSS {v} {shown}x active.")
@@ -578,6 +582,7 @@ fn load() -> Result<Api, String> {
         let _ = VERSION.set(format!("{}.{}.{}", v.major, v.minor, v.patch));
         if xemfg_unlock::apply(fg, xell, &v) {
             UNLOCKED.store(true, Release);
+            let _ = pacer::install(fg, &v);
         }
     }
     Ok(Api {
@@ -783,6 +788,7 @@ pub(crate) fn swap_chain(
     let interpolated = initial_gen.clamp(1, max_interpolated);
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    let flip_paced = pacer::register(fg, device, interpolated + 1);
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
         Err(e) => {
@@ -797,6 +803,7 @@ pub(crate) fn swap_chain(
         most = max_interpolated + 1,
         multiplier = if initial_gen == 0 { 0 } else { interpolated + 1 },
         unlocked = UNLOCKED.load(Relaxed),
+        flip_queue_pacer = flip_paced,
         "XeSS frame generation: its swap chain presents"
     );
     *held() = Some(Running {
@@ -847,9 +854,9 @@ pub(crate) fn tag(
     let api = api()?;
     let id = r.id;
     sleep(api, r);
-    // SAFETY: a live XeLL context; markers of the frame's id.
+    // SAFETY: a live XeLL context; SIMULATION_START was emitted when `sleep` began this frame.
     unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
+        for marker in [XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
             (api.xell_marker)(r.xell, id, marker);
         }
     }
@@ -872,6 +879,7 @@ pub(crate) fn tag(
                 "XeSS frame generation: multiplier updated live"
             );
             r.interpolated = target_interp;
+            pacer::notify_outputs(target_interp + 1);
         } else {
             tracing::warn!(
                 code = rc,
@@ -949,7 +957,10 @@ fn sleep(api: &Api, r: &mut Running) {
     if r.slept != Some(r.id) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
+        unsafe {
+            (api.xell_sleep)(r.xell, r.id);
+            (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_START);
+        };
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
@@ -965,6 +976,9 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         if !on {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
+            pacer::notify_paused();
+        } else {
+            pacer::notify_outputs(r.interpolated + 1);
         }
     }
 }
