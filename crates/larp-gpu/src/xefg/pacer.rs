@@ -23,11 +23,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
-use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain1, IDXGISwapChain2};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, SetEvent,
     SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS, WaitForSingleObject,
@@ -130,8 +132,9 @@ fn now_ns() -> i64 {
 /// Display-clock jitter buffer (adapted from `dashdogy/MFG-Unlocker` `JitterBufferClock`, MIT).
 ///
 /// Tracks the smoothed real-frame hand-over cadence, rejects isolated hitches (`> 1.5x` period),
-/// rescales smoothly across live multiplier switches (`2x..=6x`), and uses `first_at_readiness`
-/// (`kFirstGap = 0.90`) so generated frames space evenly without adding a full frame of input lag.
+/// rescales smoothly across live multiplier switches (`2x..=6x`), and phase-locks every batch
+/// to a small adaptive jitter cushion (`0.25` batch at 2x, `0.15` batch at 3x–6x) so base-frame
+/// variations of ±6–8 ms are absorbed cleanly instead of causing display judder.
 #[derive(Debug, Clone)]
 pub(crate) struct JitterBufferClock {
     last_submit_ns: i64,
@@ -141,6 +144,11 @@ pub(crate) struct JitterBufferClock {
     interval: f64,
     effective_ns: i64,
     floor_ns: i64,
+    target_ns: i64,
+    prod_window: [i64; 16],
+    prod_count: usize,
+    prod_idx: usize,
+    buffer_override: Option<f64>,
     hitch_run: u32,
     since_hitch: u32,
     late_firsts: u64,
@@ -160,8 +168,10 @@ impl JitterBufferClock {
     pub const MAX_DELTA_NS: i64 = 250_000_000; // 250 ms
     pub const MAX_HOLD_NS: i64 = 100_000_000; // 100 ms
     pub const MIN_INTERVAL_NS: f64 = 1_000_000.0; // 1 ms
-    pub const FIRST_GAP: f64 = 0.90;
     pub const RATE_GAIN: f64 = 0.125;
+    pub const PHASE_GAIN: f64 = 0.06;
+    pub const MAX_CORRECTION: f64 = 0.04;
+    pub const PROD_MARGIN_NS: i64 = 1_500_000; // 1.5 ms
     pub const HITCH_NUM: i64 = 3;
     pub const HITCH_DEN: i64 = 2;
     pub const HITCH_RUN: u32 = 3;
@@ -169,6 +179,10 @@ impl JitterBufferClock {
     pub const CADENCE_CLAMP: f64 = 2.0;
 
     pub fn new() -> Self {
+        let buffer_override = std::env::var("AETOS_XEFG_BUFFER_FRAC")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..=0.5).contains(v));
         Self {
             last_submit_ns: 0,
             last_flip_ns: 0,
@@ -177,6 +191,11 @@ impl JitterBufferClock {
             interval: 0.0,
             effective_ns: 0,
             floor_ns: 0,
+            target_ns: 0,
+            prod_window: [0; 16],
+            prod_count: 0,
+            prod_idx: 0,
+            buffer_override,
             hitch_run: 0,
             since_hitch: Self::HITCH_SPACING,
             late_firsts: 0,
@@ -188,26 +207,44 @@ impl JitterBufferClock {
         let floor = self.floor_ns;
         let late = self.late_firsts;
         let hitches = self.hitches;
+        let ov = self.buffer_override;
         *self = Self::new();
         self.floor_ns = floor;
         self.late_firsts = late;
         self.hitches = hitches;
+        self.buffer_override = ov;
     }
 
-    /// Earliest display slot for the next output BEFORE its GPU copy completes (gate-ahead).
+    /// Adaptive jitter buffer fraction: 0.25 batch at 2x (~8 ms at 30 FPS to absorb ±8 ms jitter
+    /// cleanly across the wide 16.7 ms 2x slot), 0.15 batch at 3x–6x (~5 ms, ultra-snappy).
+    fn buffer_fraction(&self, outputs: u32) -> f64 {
+        if let Some(ov) = self.buffer_override {
+            return ov;
+        }
+        if outputs <= 2 { 0.25 } else { 0.15 }
+    }
+
+    fn prod_p90(&self) -> i64 {
+        if self.prod_count == 0 {
+            return 0;
+        }
+        let mut s = [0i64; 16];
+        s[..self.prod_count].copy_from_slice(&self.prod_window[..self.prod_count]);
+        s[..self.prod_count].sort_unstable();
+        let idx = ((self.prod_count - 1) * 9) / 10;
+        s[idx]
+    }
+
+    /// Target display slot for the next output BEFORE its GPU copy completes (gate-ahead).
     /// Returns `0` when the clock has not learned a cadence yet.
-    pub fn slot(&self, first: bool) -> i64 {
+    pub fn slot(&self, _first: bool) -> i64 {
         if !self.released || self.effective_ns <= 0 {
             return 0;
         }
-        let spacing = if first {
-            ((Self::FIRST_GAP * self.effective_ns as f64) as i64).max(self.floor_ns)
-        } else {
-            self.effective_ns
-        };
-        self.last_flip_ns.saturating_add(spacing)
+        self.last_flip_ns.saturating_add(self.effective_ns.max(self.floor_ns))
     }
 
+    #[allow(dead_code)]
     pub fn interval_ns(&self) -> i64 {
         self.effective_ns
     }
@@ -294,10 +331,42 @@ impl JitterBufferClock {
                 self.last_submit_ns = submit_ns;
             }
             self.outputs = outputs;
+
+            // Track GPU production latency (`ready - submit`) for adaptive jitter target.
+            if submit_ns > 0 && ready_ns > submit_ns && (ready_ns - submit_ns) < Self::MAX_HOLD_NS {
+                self.prod_window[self.prod_idx] = ready_ns - submit_ns;
+                self.prod_idx = (self.prod_idx + 1) % self.prod_window.len();
+                if self.prod_count < self.prod_window.len() {
+                    self.prod_count += 1;
+                }
+            }
+
+            // Phase-lock the display clock toward `submit + target_ns` with gentle ±4% nudge.
+            if self.interval > 0.0 {
+                let batch_ns = self.interval * f64::from(outputs);
+                let frac = self.buffer_fraction(outputs);
+                let base_target = (frac * batch_ns) as i64;
+                let prod_need = self.prod_p90().saturating_add(Self::PROD_MARGIN_NS);
+                let ceiling = (0.50 * batch_ns) as i64;
+                self.target_ns = base_target.max(prod_need).min(ceiling);
+
+                if !out.hitch && self.released && submit_ns > 0 && self.effective_ns > 0 && self.target_ns > 0 {
+                    let next_slot = self.last_flip_ns.saturating_add(self.interval.round() as i64);
+                    let latency = next_slot.saturating_sub(submit_ns);
+                    let error = ((latency - self.target_ns) as f64 / batch_ns).clamp(-1.0, 1.0);
+                    let correction = (Self::PHASE_GAIN * error).clamp(-Self::MAX_CORRECTION, Self::MAX_CORRECTION);
+                    self.effective_ns = ((self.interval * (1.0 - correction)).round() as i64)
+                        .max(self.floor_ns)
+                        .max(Self::MIN_INTERVAL_NS as i64);
+                }
+            }
         }
 
         let target = if committed_ns > 0 {
             committed_ns
+        } else if first && !self.released && self.target_ns > 0 && submit_ns > 0 {
+            // Seed the initial cushion on startup/reset.
+            submit_ns.saturating_add(self.target_ns)
         } else {
             self.slot(first)
         };
@@ -320,6 +389,116 @@ impl JitterBufferClock {
         out.ns = planned;
         out.interval_ns = self.effective_ns;
         out
+    }
+}
+
+/// Temporarily raises `BufferCount` on `IDXGIFactory2::CreateSwapChainForHwnd` (vtable slot 15)
+/// while `xefgSwapChainD3D12InitFromSwapChainDesc` creates XeFG's internal native swap chain.
+/// Intel's SDK ignores `desc.BufferCount` and hardcodes 3 buffers; raising it to 8 lets the
+/// Flip Queue pace 2x–6x batches cleanly without DXGI backbuffer stalls.
+pub(super) struct NativeBuffersScope {
+    factory_obj: *mut *const *const c_void,
+    orig_vtable: *const *const c_void,
+}
+
+type CreateSwapChainForHwndFn = unsafe extern "system" fn(
+    this: *mut c_void,
+    device: *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen: *const c_void,
+    restrict: *mut c_void,
+    swapchain: *mut *mut c_void,
+) -> i32;
+
+const FACTORY_VTABLE_SLOTS: usize = 32;
+const SLOT_CREATE_FOR_HWND: usize = 15;
+
+static FACTORY_SCOPE_LOCK: Mutex<()> = Mutex::new(());
+static mut FACTORY_VTABLE_COPY: [*const c_void; FACTORY_VTABLE_SLOTS + 1] = [std::ptr::null(); FACTORY_VTABLE_SLOTS + 1];
+static ORIG_CREATE_FOR_HWND: AtomicUsize = AtomicUsize::new(0);
+static TARGET_NATIVE_BUFFERS: AtomicU32 = AtomicU32::new(8);
+
+unsafe extern "system" fn raised_create_swap_chain_for_hwnd(
+    this: *mut c_void,
+    device: *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen: *const c_void,
+    restrict: *mut c_void,
+    swapchain: *mut *mut c_void,
+) -> i32 {
+    let orig_addr = ORIG_CREATE_FOR_HWND.load(Ordering::Acquire);
+    let orig: CreateSwapChainForHwndFn = unsafe { std::mem::transmute(orig_addr) };
+    let target = TARGET_NATIVE_BUFFERS.load(Ordering::Acquire);
+    if !desc.is_null() && target >= 4 {
+        // SAFETY: caller passed a valid `DXGI_SWAP_CHAIN_DESC1`.
+        let orig_desc = unsafe { *desc };
+        if orig_desc.BufferCount < target {
+            let mut raised = orig_desc;
+            raised.BufferCount = target;
+            let hr = unsafe { orig(this, device, hwnd, &raised, fullscreen, restrict, swapchain) };
+            if hr >= 0 {
+                tracing::info!(
+                    requested = orig_desc.BufferCount,
+                    created = target,
+                    "XeMFG native swap chain: raised backbuffer count for non-blocking 2x-6x flip queue"
+                );
+                return hr;
+            }
+            tracing::warn!(
+                hr,
+                requested = orig_desc.BufferCount,
+                target,
+                "XeMFG native swap chain: raised BufferCount refused, falling back to stock"
+            );
+        }
+    }
+    unsafe { orig(this, device, hwnd, desc, fullscreen, restrict, swapchain) }
+}
+
+impl NativeBuffersScope {
+    pub(super) fn enter(factory: &IDXGIFactory2, target_buffers: u32) -> Option<(Self, std::sync::MutexGuard<'static, ()>)> {
+        if !INSTALLED.load(Ordering::Acquire) || target_buffers < 4 {
+            return None;
+        }
+        let guard = FACTORY_SCOPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let obj = factory.as_raw() as *mut *const *const c_void;
+        if obj.is_null() {
+            return None;
+        }
+        // SAFETY: live COM IDXGIFactory2 object; vtable has at least 16 entries (0..=15).
+        let orig_vtable = unsafe { *obj };
+        if orig_vtable.is_null() {
+            return None;
+        }
+        let orig_create = read_checked::<usize>((orig_vtable as usize) + SLOT_CREATE_FOR_HWND * size_of::<usize>())?;
+        if orig_create == 0 {
+            return None;
+        }
+        unsafe {
+            // Preserve optional RTTI pointer at vtable[-1] if readable.
+            FACTORY_VTABLE_COPY[0] = read_checked::<*const c_void>((orig_vtable as usize).wrapping_sub(size_of::<usize>()))
+                .unwrap_or(std::ptr::null());
+            for i in 0..FACTORY_VTABLE_SLOTS {
+                FACTORY_VTABLE_COPY[1 + i] =
+                    read_checked::<*const c_void>((orig_vtable as usize) + i * size_of::<usize>())
+                        .unwrap_or(std::ptr::null());
+            }
+            FACTORY_VTABLE_COPY[1 + SLOT_CREATE_FOR_HWND] = raised_create_swap_chain_for_hwnd as *const () as *const c_void;
+            ORIG_CREATE_FOR_HWND.store(orig_create, Ordering::Release);
+            TARGET_NATIVE_BUFFERS.store(target_buffers.clamp(4, 12), Ordering::Release);
+            let copy_ptr = (&raw const FACTORY_VTABLE_COPY[1]) as *const *const c_void;
+            *obj = copy_ptr;
+        }
+        Some((Self { factory_obj: obj, orig_vtable }, guard))
+    }
+}
+
+impl Drop for NativeBuffersScope {
+    fn drop(&mut self) {
+        // SAFETY: restores the exact original COM vtable pointer before releasing the scope lock.
+        unsafe { *self.factory_obj = self.orig_vtable };
     }
 }
 
@@ -1221,20 +1400,56 @@ mod tests {
         }
         let steady = clock.interval_ns();
 
-        // Single 90 ms hitch must be ignored (no cadence stretch).
+        // Single 90 ms hitch must be ignored (no cadence stretch toward 22.5 ms).
         t += 90_000_000;
         let r = clock.plan(t + 1_000_000, t, true, 4, clock.slot(true));
         assert!(r.hitch);
-        assert_eq!(clock.interval_ns(), steady);
+        assert!((clock.interval_ns() - steady).abs() < 100_000, "hitch stretched interval: {} vs {}", clock.interval_ns(), steady);
 
-        // Live switch 4x -> 5x rescales interval from ~8.33 ms to ~6.67 ms immediately.
+        // Live switch 4x -> 5x rescales interval from ~8.33 ms to ~6.67 ms (±4% phase lock).
         t += batch_ns;
         let r5 = clock.plan(t + 1_000_000, t, true, 5, 0);
         assert!(
-            (r5.interval_ns - 6_666_667).abs() < 250_000,
+            (r5.interval_ns - 6_666_667).abs() < 350_000,
             "expected ~6.67 ms after 4x->5x switch, got {} ns",
             r5.interval_ns
         );
+    }
+
+    #[test]
+    fn clock_smooths_2x_with_base_jitter() {
+        let mut clock = JitterBufferClock::new();
+        let mut t = 1_000_000_000i64;
+        // Warm up 2x at 30 FPS (33.33 ms -> 16.67 ms slots).
+        for _ in 0..10 {
+            let s0 = clock.slot(true);
+            let r0 = clock.plan(t + 2_000_000, t, true, 2, s0);
+            let s1 = clock.slot(false);
+            let _r1 = clock.plan(r0.ns + 500_000, 0, false, 2, s1);
+            t += 33_333_333;
+        }
+        let late_before = clock.late_firsts();
+        // Now feed alternating ±5 ms base frame jitter (28.3 ms / 38.3 ms).
+        let deltas = [28_333_333i64, 38_333_333, 29_333_333, 37_333_333, 28_333_333, 38_333_333];
+        let mut flips = Vec::new();
+        for &d in &deltas {
+            let s0 = clock.slot(true);
+            let r0 = clock.plan(t + 2_000_000, t, true, 2, s0);
+            flips.push(r0.ns);
+            let s1 = clock.slot(false);
+            let r1 = clock.plan(r0.ns + 500_000, 0, false, 2, s1);
+            flips.push(r1.ns);
+            t += d;
+        }
+        assert_eq!(clock.late_firsts(), late_before, "2x cushion should absorb ±5 ms jitter with 0 late_firsts");
+        for w in flips.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(
+                (gap - 16_666_667).abs() < 1_000_000,
+                "2x flip gap drifted despite cushion: {:.2} ms",
+                gap as f64 / 1e6
+            );
+        }
     }
 
     #[test]

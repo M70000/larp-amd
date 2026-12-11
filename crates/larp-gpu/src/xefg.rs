@@ -770,11 +770,16 @@ pub(crate) fn swap_chain(
     };
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
-    let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
-        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+    // Temporarily raise IDXGIFactory2::CreateSwapChainForHwnd BufferCount to 8 (XeFG ignores
+    // desc.BufferCount and hardcodes 3) so 2x-6x flip-queue batches never stall DXGI Present.
+    let code = {
+        let _buffers_scope = pacer::NativeBuffersScope::enter(factory, desc.BufferCount.max(8));
+        unsafe {
+            (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+            (api.set_latency)(fg, xell);
+            let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+            if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+        }
     };
     if code != SUCCESS || chain.is_null() {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
