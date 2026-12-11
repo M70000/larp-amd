@@ -254,12 +254,12 @@ fn default_staging_bytes(ram_gib: Option<u64>) -> u64 {
     }
 }
 
-/// Parses `LARP_DSTORAGE_PRIORITY` (-2..=2). Defaults to `0` (`THREAD_PRIORITY_NORMAL`)
-/// so texture-streaming workers stay below `HIGHEST` (+2) frame/recording threads and
-/// `TIME_CRITICAL` (+15) audio/pacer threads without starving at `BELOW_NORMAL` (-1).
+/// Parses `LARP_DSTORAGE_PRIORITY` (-2..=2). Defaults to `-1` (`THREAD_PRIORITY_BELOW_NORMAL`)
+/// so decompression workers stay below the title's `NORMAL`-priority streaming/main threads
+/// and `HIGHEST` recording/frame threads on 8-core CPUs.
 fn priority_from(raw: Option<&str>) -> i32 {
     raw.and_then(|s| s.trim().parse::<i32>().ok())
-        .map_or(0, |p| p.clamp(-2, 2))
+        .map_or(-1, |p| p.clamp(-2, 2))
 }
 
 fn worker_priority() -> i32 {
@@ -317,6 +317,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Auto-detected USB bridge read concurrency cap (`None` for NVMe/SATA).
+    usb_limit: Option<&'static FileReadLimit>,
 }
 
 /// Handles a file keeps for workers; workers past this many share them.
@@ -324,10 +326,12 @@ const READERS: usize = 64;
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
+        let usb_limit = detect_usb_read_limit(&file);
         File {
             file,
             readers: (0..READERS).map(|_| OnceLock::new()).collect(),
             id,
+            usb_limit,
         }
     }
 
@@ -381,6 +385,8 @@ fn reopen(file: &std::fs::File) -> Option<std::fs::File> {
 thread_local! {
     /// This thread's number among the workers (`None`: not a worker).
     static WORKER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Current worker job's `(priority_class, seq)` for priority-aware file-read gating.
+    static JOB_PRIORITY: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((1, 0)) };
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -515,6 +521,7 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    class: usize,
     seq: u64,
     request: Request,
     /// Its destination ([`Command::Read`]), taken when it has run.
@@ -673,6 +680,7 @@ fn work(scheduler: &'static Scheduler, number: usize, priority: i32) {
         };
         drop(lanes);
         stats::started(job.queued);
+        JOB_PRIORITY.set((job.class, job.seq));
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -790,6 +798,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,
@@ -1385,18 +1394,57 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
-/// Limits concurrent archive reads independently of the workers that decode them.
+/// Priority-aware semaphore limiting concurrent archive reads so slow USB
+/// bridges (especially BOT without UASP/NCQ) are not flooded by 12 simultaneous
+/// random seeks, and `REALTIME`/`HIGH` requests always claim the next read slot
+/// ahead of `NORMAL`/`LOW` requests.
 struct FileReadLimit {
-    available: Mutex<usize>,
+    state: Mutex<FileReadState>,
     ready: Condvar,
 }
 
+struct FileReadState {
+    available: usize,
+    next_ticket: u64,
+    /// Waiting callers ordered by `(Reverse(priority_class), seq, ticket)`.
+    waiters: std::collections::BTreeSet<(std::cmp::Reverse<usize>, u64, u64)>,
+}
+
 impl FileReadLimit {
+    fn new(reads: usize) -> Self {
+        Self {
+            state: Mutex::new(FileReadState {
+                available: reads,
+                next_ticket: 0,
+                waiters: std::collections::BTreeSet::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
     fn acquire(&self) -> FileReadPermit<'_> {
-        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
-        let mut available = self.ready.wait_while(available, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
-        *available -= 1;
-        FileReadPermit(self)
+        let (class, seq) = JOB_PRIORITY.get();
+        self.acquire_with_priority(class, seq)
+    }
+
+    fn acquire_with_priority(&self, class: usize, seq: u64) -> FileReadPermit<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.available > 0 && st.waiters.is_empty() {
+            st.available -= 1;
+            return FileReadPermit(self);
+        }
+        let ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        let key = (std::cmp::Reverse(class), seq, ticket);
+        st.waiters.insert(key);
+        loop {
+            if st.available > 0 && st.waiters.first() == Some(&key) {
+                st.waiters.remove(&key);
+                st.available -= 1;
+                return FileReadPermit(self);
+            }
+            st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1404,8 +1452,10 @@ struct FileReadPermit<'a>(&'a FileReadLimit);
 
 impl Drop for FileReadPermit<'_> {
     fn drop(&mut self) {
-        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.ready.notify_one();
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.available += 1;
+        drop(st);
+        self.0.ready.notify_all();
     }
 }
 
@@ -1417,9 +1467,146 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
             tracing::warn!(%value, "dstorage: LARP_DSTORAGE_FILE_READS must be between 1 and 64");
             return None;
         };
-        tracing::info!(reads, "dstorage: concurrent archive reads limited");
-        Some(FileReadLimit { available: Mutex::new(reads), ready: Condvar::new() })
+        tracing::info!(reads, "dstorage: concurrent archive reads limited (LARP_DSTORAGE_FILE_READS)");
+        Some(FileReadLimit::new(reads))
     }).as_ref()
+}
+
+/// Extracts a Win32 volume device path (`\\.\X:`) from `GetFinalPathNameByHandleW`
+/// output (`\\?\X:\...`). Returns `None` for UNC or non-drive-letter paths.
+fn volume_device_path_from_final(final_path: &str) -> Option<String> {
+    let trimmed = final_path.strip_prefix(r"\\?\").unwrap_or(final_path);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!(r"\\.\{}:", bytes[0].to_ascii_uppercase() as char))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn detect_usb_read_limit(file: &std::fs::File) -> Option<&'static FileReadLimit> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct StorageDeviceDescriptorHeader {
+        version: u32,
+        size: u32,
+        device_type: u8,
+        device_type_modifier: u8,
+        removable_media: u8,
+        command_queueing: u8,
+        vendor_id_offset: u32,
+        product_id_offset: u32,
+        product_revision_offset: u32,
+        serial_number_offset: u32,
+        bus_type: u32,
+        raw_properties_length: u32,
+    }
+
+    const BUS_TYPE_USB: u32 = 7;
+
+    let mut buf = [0u16; 512];
+    // SAFETY: valid file handle and output buffer.
+    let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    let final_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let volume = volume_device_path_from_final(&final_path)?;
+
+    // Cache per drive letter (A..=Z) so we only query IOCTL_STORAGE_QUERY_PROPERTY once per volume.
+    static VOLUME_LIMITS: OnceLock<Mutex<HashMap<String, Option<&'static FileReadLimit>>>> = OnceLock::new();
+    let mut cache = VOLUME_LIMITS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&cached) = cache.get(&volume) {
+        return cached;
+    }
+
+    let wide: Vec<u16> = volume.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: zero access mask queries storage metadata without requiring admin rights.
+    let dev = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if dev == INVALID_HANDLE_VALUE {
+        cache.insert(volume, None);
+        return None;
+    }
+    let query = StoragePropertyQuery { property_id: 0, query_type: 0, additional: [0; 4] };
+    let mut out = [0u8; 512];
+    let mut returned = 0u32;
+    // SAFETY: valid device handle and properly sized input/output buffers.
+    let ok = unsafe {
+        DeviceIoControl(
+            dev,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<StoragePropertyQuery>() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: valid handle opened above.
+    unsafe { CloseHandle(dev) };
+    if ok == 0 || (returned as usize) < size_of::<StorageDeviceDescriptorHeader>() {
+        cache.insert(volume, None);
+        return None;
+    }
+    // SAFETY: `returned >= size_of::<StorageDeviceDescriptorHeader>()`.
+    let desc = unsafe { std::ptr::read_unaligned(out.as_ptr().cast::<StorageDeviceDescriptorHeader>()) };
+    let limit = if desc.bus_type == BUS_TYPE_USB {
+        if desc.command_queueing == 0 {
+            tracing::warn!(
+                volume = %volume,
+                bus = "USB-BOT",
+                file_read_limit = 2,
+                "dstorage: game archive is on a USB BOT drive without UASP/NCQ; auto-capping concurrent archive reads to 2 to prevent USB latency spikes (connect via a USB 3.x port/cable for full NVMe speed)"
+            );
+            Some(&*Box::leak(Box::new(FileReadLimit::new(2))))
+        } else {
+            tracing::info!(
+                volume = %volume,
+                bus = "USB-UASP",
+                file_read_limit = 4,
+                "dstorage: game archive is on a USB UASP drive; auto-capping concurrent archive reads to 4"
+            );
+            Some(&*Box::leak(Box::new(FileReadLimit::new(4))))
+        }
+    } else {
+        None
+    };
+    cache.insert(volume, limit);
+    limit
+}
+
+#[cfg(not(windows))]
+fn detect_usb_read_limit(_file: &std::fs::File) -> Option<&'static FileReadLimit> {
+    None
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1428,11 +1615,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
-    let file = unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .reader();
+    let file_state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let _permit = file_read_limit()
+        .or(file_state.usb_limit)
+        .map(FileReadLimit::acquire);
+    let file = file_state.reader();
     let mut done = 0;
     loop {
         if done == out.len() {
@@ -1830,9 +2018,9 @@ mod queue_tests {
 
     #[test]
     fn worker_priority_and_staging_floor_defaults() {
-        assert_eq!(priority_from(None), 0);
-        assert_eq!(priority_from(Some("bad")), 0);
-        assert_eq!(priority_from(Some("-1")), -1);
+        assert_eq!(priority_from(None), -1);
+        assert_eq!(priority_from(Some("bad")), -1);
+        assert_eq!(priority_from(Some("0")), 0);
         assert_eq!(priority_from(Some("-5")), -2);
         assert_eq!(priority_from(Some("9")), 2);
         assert_eq!(default_staging_bytes(Some(15)), 32 << 20);
@@ -1840,6 +2028,51 @@ mod queue_tests {
         assert_eq!(default_staging_bytes(Some(23)), 64 << 20);
         assert_eq!(default_staging_bytes(Some(31)), 64 << 20);
         assert_eq!(default_staging_bytes(None), 32 << 20);
+        assert_eq!(volume_device_path_from_final(r"\\?\f:\GTA6\levels.rpf").as_deref(), Some(r"\\.\F:"));
+        assert_eq!(volume_device_path_from_final(r"C:\data.bin").as_deref(), Some(r"\\.\C:"));
+        assert_eq!(volume_device_path_from_final(r"\\?\UNC\server\share\file"), None);
+    }
+
+    #[test]
+    fn priority_file_read_limit_wakes_realtime_ahead_of_low() {
+        use std::sync::Arc;
+        let limit = Arc::new(FileReadLimit::new(1));
+        let hold = limit.acquire_with_priority(1, 0);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let spawn_waiter = |class: usize, seq: u64, tag: &'static str| {
+            let limit = limit.clone();
+            let order = order.clone();
+            let entered_tx = entered_tx.clone();
+            std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                let _p = limit.acquire_with_priority(class, seq);
+                order.lock().unwrap().push(tag);
+            })
+        };
+
+        let t_low = spawn_waiter(0, 1, "low");
+        entered_rx.recv().unwrap();
+        let t_high = spawn_waiter(2, 2, "high");
+        entered_rx.recv().unwrap();
+        let t_rt = spawn_waiter(3, 3, "realtime");
+        entered_rx.recv().unwrap();
+
+        // Wait until all 3 waiters are registered in the priority set.
+        for _ in 0..200 {
+            if limit.state.lock().unwrap().waiters.len() == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(limit.state.lock().unwrap().waiters.len(), 3);
+
+        drop(hold);
+        t_low.join().unwrap();
+        t_high.join().unwrap();
+        t_rt.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["realtime", "high", "low"]);
     }
 }
 
