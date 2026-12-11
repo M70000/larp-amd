@@ -308,9 +308,63 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text) and enables the console's floating-point
+/// denormal flushing. Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title and audio threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling to avoid slow subnormal arithmetic
+/// in the title's mixer, DSP reverb, and XMA/Opus decoders.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -366,9 +420,10 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// A title image's new thread, wrapped to enable console FTZ+DAZ denormal
+/// flushing and bound where the title's threads run (the module's text) before
+/// it runs: created suspended, bound, then let go unless the title asked for
+/// it suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -378,16 +433,29 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let (entry, arg, boxed) = if !start.is_null() && flush_denormals() {
+        // SAFETY: title passed a Windows thread start routine (`LPTHREAD_START_ROUTINE`).
+        let start_fn: extern "system" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(start) };
+        let raw = Box::into_raw(Box::new(Start { start: start_fn, parameter }));
+        (title_start as *const c_void, raw.cast::<c_void>(), Some(raw))
+    } else {
+        (start, parameter, None)
+    };
+    let bind_it = bound_to().is_some();
+    let create_flags = if bind_it { flags | CREATE_SUSPENDED } else { flags };
+    let thread = create(attributes, stack, entry, arg, create_flags, id);
     if thread.is_null() {
+        if let Some(raw) = boxed {
+            // SAFETY: thread creation failed, so `title_start` will never run.
+            drop(unsafe { Box::from_raw(raw) });
+        }
         return thread;
     }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if bind_it {
+        bind(thread, Side::Title);
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
     }
     thread
 }
