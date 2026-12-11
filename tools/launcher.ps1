@@ -161,7 +161,6 @@ function Only-For-Card([object[]]$items, [string[]]$hide, [string]$now) {
 $notHere = @()
 if ($isAmd -or $isIntel) { $notHere += 'dlss', 'dlss2', 'dlss3', 'dlss4', 'reflex', 'boost' }
 if ($isNvidia -or $isIntel) { $notHere += 'antilag2' }
-if (-not $isIntel -and ($isAmd -or $isNvidia)) { $notHere += 'xess3', 'xess4' }
 
 # --- Option definitions ---
 $consoles    = @(@('Xbox Series X (best picture; 12 GB+ VRAM)', 'x'), @('Xbox Series S (lower detail; 8-10 GB)', 's'))
@@ -179,16 +178,26 @@ $upNow       = Get-Set 'upscaler' $ownUpscaler
 $upscalers   = Only-For-Card @(@('FSR (AMD; all GPUs)', 'fsr'), @('DLSS (NVIDIA only)', 'dlss'), @('Game native (no FG)', 'off')) $notHere $upNow
 $modes       = @(@('Native (AA only)', 'native'), @('Quality', 'quality'), @('Balanced (default)', 'balanced'), @('Performance', 'performance'), @('Ultra performance', 'ultra performance'))
 $sharps      = @(@('Off (default)', 'off'), @('0.2', '0.2'), @('0.4', '0.4'), @('0.6', '0.6'), @('0.8', '0.8'), @('1.0', '1'))
-$fgNow       = switch -Regex ((Get-Opt 'xess_fg' 'off')) {
-    '^[234]$' { 'xess' + $_; break }
-    default {
-        $n = Get-Set 'frame_generation' 'off'
-        if ($n -match '^([234])x$') { if ((Get-Set 'frame_generator' 'fsr') -eq 'dlss') { 'dlss' + $Matches[1] } else { 'fsr' + $Matches[1] } } else { 'off' }
+$fgNow       = & {
+    $gen = Get-Set 'frame_generator' ''
+    $n = Get-Set 'frame_generation' 'off'
+    if ($gen -eq 'xess' -and $n -match '^([2-6])x$') {
+        'xess' + $Matches[1]
+    } elseif ((Get-Opt 'xess_fg' 'off') -match '^[2-6]$') {
+        'xess' + $Matches[0]
+    } elseif ($n -match '^([2-6])x$') {
+        if ($gen -eq 'dlss') { 'dlss' + $Matches[1] } elseif ($gen -eq 'xess') { 'xess' + $Matches[1] } else { 'fsr' + $Matches[1] }
+    } else {
+        'off'
     }
 }
 $fgsRaw = @(
-    @('Intel XeSS 2x (all GPUs; 12 GB+)', 'xess2'), @('Off', 'off'),
-    @('Intel XeSS 3x (Intel Arc)', 'xess3'), @('Intel XeSS 4x (Intel Arc)', 'xess4'),
+    @('Intel XeSS 2x (all GPUs; 12 GB+)', 'xess2'),
+    @('Intel XeSS 3x (XeMFG)', 'xess3'),
+    @('Intel XeSS 4x (XeMFG)', 'xess4'),
+    @('Intel XeSS 5x (XeMFG)', 'xess5'),
+    @('Intel XeSS 6x (XeMFG)', 'xess6'),
+    @('Off', 'off'),
     @('FSR 2x', 'fsr2'), @('FSR 3x', 'fsr3'), @('FSR 4x', 'fsr4'),
     @('DLSS 2x (NVIDIA)', 'dlss2'), @('DLSS 3x (RTX 50)', 'dlss3'), @('DLSS 4x (RTX 50)', 'dlss4')
 )
@@ -1082,7 +1091,7 @@ $cRate     = Add-WpfChoice $pScreen  'Frame-rate cap'    $rates       (Index-Of 
 $cUp       = Add-WpfChoice $pUpscale 'Upscaler'          $upscalers   (Index-Of $upscalers $upNow) 'FSR or DLSS required for frame generation.'
 $cMode     = Add-WpfChoice $pUpscale 'Upscaler quality'  $modes       (Index-Of $modes (Get-Set 'upscaler_mode' 'balanced')) 'Internal render scale quality.'
 $cSharp    = Add-WpfChoice $pUpscale 'Sharpening'        $sharps      (Index-Of $sharps (Get-Set 'upscaler_sharpening' 'off')) 'Upscaler sharpening strength.'
-$cFrameGen = Add-WpfChoice $pUpscale 'Frame generation'  $fgs         (Index-Of $fgs $fgNow) 'Intel XeSS 2x, FSR FG, or DLSS FG.'
+$cFrameGen = Add-WpfChoice $pUpscale 'Frame generation'  $fgs         (Index-Of $fgs $fgNow) 'Intel XeSS MFG (2x-6x on AMD/NVIDIA/Intel), FSR FG, or DLSS FG. Live-configurable in F10.'
 $cLag      = Add-WpfChoice $pUpscale 'Low latency'       $lowLags     (Index-Of $lowLags $lagNow) 'AMD Anti-Lag 2 or NVIDIA Reflex.'
 $cTex      = Add-WpfChoice $pDetail  'Texture detail'    $textures    (Index-Of $textures (Get-Set 'texture_detail' 'full')) 'Lower only on 8 GB VRAM cards.'
 $cBlur     = Add-WpfChoice $pDetail  'Motion blur'       $blurs       (Index-Of $blurs ($(if ($gameSet.ContainsKey('motion_blur')) { $gameSet['motion_blur'] } else { 'default' }))) 'Camera motion blur.'
@@ -1410,7 +1419,7 @@ function Save-Choices {
         compile_threads = $threadOpts[$cThreads.SelectedIndex][1]
         pipeline_hold   = $holds[$cHold.SelectedIndex][1]
         fg_proxy        = $proxies[$cProxy.SelectedIndex][1]
-        xess_fg         = $(if ($fgPick -match '^xess([234])$') { $Matches[1] } else { 'off' })
+        xess_fg         = $(if ($fgPick -match '^xess([2-6])$') { $Matches[1] } else { 'off' })
         game_taa        = $taa[$cTaa.SelectedIndex][1]
         fg_hudless      = $huds[$cHud.SelectedIndex][1]
         bindings_only   = $(if ($chkOnlyKeys.IsChecked) { 'on' } else { 'off' })
@@ -1430,8 +1439,8 @@ function Save-Choices {
         upscaler            = $up
         upscaler_mode       = $modes[$cMode.SelectedIndex][1]
         upscaler_sharpening = $sharps[$cSharp.SelectedIndex][1]
-        frame_generation    = $(if ($fgPick -match '^(fsr|dlss)([234])$') { $Matches[2] + 'x' } else { 'off' })
-        frame_generator     = $(if ($fgPick -like 'dlss*') { 'dlss' } else { 'fsr' })
+        frame_generation    = $(if ($fgPick -match '^(xess|fsr|dlss)([2-6])$') { $Matches[2] + 'x' } else { 'off' })
+        frame_generator     = $(if ($fgPick -like 'xess*') { 'xess' } elseif ($fgPick -like 'dlss*') { 'dlss' } else { 'fsr' })
         antilag2            = $(if ($lag -eq 'antilag2') { 'on' } else { 'off' })
         reflex              = $(if ($lag -eq 'reflex') { 'on' } elseif ($lag -eq 'boost') { 'boost' } else { 'off' })
         texture_detail      = $textures[$cTex.SelectedIndex][1]

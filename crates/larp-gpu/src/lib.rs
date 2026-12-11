@@ -55,7 +55,7 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
-mod xefg;
+pub mod xefg;
 pub mod activity;
 pub mod capture;
 pub mod screenshot;

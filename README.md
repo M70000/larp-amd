@@ -30,6 +30,13 @@ Other AMD, NVIDIA, or Intel configurations are untested. Defaults, release compi
   - Separated foreground (4 dedicated workers) and background (1 worker) pipeline compilation threads; raised `DRAWN_CAP` to 12,000 (`LARP_DRAWN_CAP` override) and `DRAWN_AGE` to 20.
   - Sliced descriptor staging sweeps across frames, raised the resource reaper budget to 256 MiB, and removed per-draw COM/clone overhead in `draw.rs` and `host.rs`.
   - Merged 8-row macro-tile texture detile/tile fast path while preserving 3D thick mip chains.
+- **Audio crackling fixes (GIMZZY / vodka suite)**
+  - `x86_64` MXCSR `FTZ+DAZ` denormal flushing on title and audio worker threads (`LARP_DENORMALS=keep` opt-out) to eliminate subnormal stalls in the mixer, DSP reverb, and XMA/Opus decoders.
+  - 2 partitioned XMA decoder workers elevated to `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"` (`LARP_AUDIO_PRIORITY=0` opt-out).
+  - 60 ms XMA decoded-ahead lead buffer (`LARP_AUDIO_BUFFER_MS`), pooled voice buffers (zero allocator jitter on the mixer thread), non-blocking `try_lock` refill on `advance_read`, and 50 ms dry-hold (`LARP_XMA_HOLD_MS`) while preserving `VXO2` overlap carry.
+- **Intel XeSS Multi-Frame Generation (XeMFG 2x-6x on AMD/NVIDIA/Intel)**
+  - Verified in-memory XeMFG unlock for Intel XeSS SDK 3.0.2 (`libxess_fg.dll` 1.3.1.78 / `libxell.dll` 1.3.2.10, adapted from [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker), MIT): unlocks 2x-6x on AMD/NVIDIA/Intel using Intel's built-in universal DX12 shader model (`AETOS_XEFG_UNLOCK=0` opt-out), disables 100-350 ms pipeline re-init on live multiplier switches, expands the generated output ring to 2 slots, and bypasses the 45.6-deg camera-turn false scene-cut detector (`AETOS_XEFG_SCENE_CUT=1` opt-out).
+  - Full F10 menu and launcher integration: `Frame generator = xess` and live `off / 2x / 3x / 4x / 5x / 6x` multiplier switching synced across `settings.ini`, F10, and the F9 HUD.
 - **D3D12 Glassmorphism overlays & launcher**
   - Hardware-accelerated monochrome frosted-glass backdrop blur behind the F9 telemetry HUD, F10 settings menu, and F12 screenshot toast (opt-out: `AETOS_OVERLAY_GLASS=0`).
   - Sidebar-tabbed F10 overlay with 2x supersampled ClearType typography, full mouse support (click tabs, toggles, dropdowns, and wheel scrolling), and a live read-only **Mods** tab.
@@ -78,7 +85,9 @@ Output binary: `target\release\larp.exe`.
 ## Credits & License
 
 - [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) — upstream AMD fork and base (`amd-4.6.1`)
-- [larpcity/larp](https://github.com/larpcity/larp) — upstream reference for CPU/submission optimizations
+- [larpcity/larp](https://github.com/larpcity/larp) — upstream reference for CPU/submission optimizations and mod loader
+- [skuza-oss/vodka](https://github.com/skuza-oss/vodka) & GIMZZY (`GimzzyLarpSrcV3.0.0`, GPL-3.0-or-later) — audio crackling fix suite
+- [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT) — verified XeSS 3.0.2 host-unlock architecture for XeMFG
 - [Marvisak/VIctory](https://github.com/Marvisak/VIctory) — original compatibility layer
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

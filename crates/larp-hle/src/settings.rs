@@ -231,6 +231,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -257,12 +258,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame (2x), 3..6 for 3x..6x.
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -513,6 +516,30 @@ pub fn load(path: PathBuf) {
                 e.key,
                 file::values(o.def)
             ),
+        }
+    }
+    // If launched via legacy `LARP_XESS_FG=2..6` (e.g. `options.ini` `xess_fg`),
+    // reflect Intel XeSS and its active multiplier in F10 so the menu never
+    // shows `Frame generation: off` / `Frame generator: fsr` while XeSS runs.
+    let env_xess = larp_gpu::xefg::env_asked();
+    if env_xess >= 2 {
+        let already_xess = opts
+            .iter()
+            .find(|o| o.def.target == Target::FrameGenerator)
+            .and_then(|o| o.wanted.map(|i| o.def.choices[i].value))
+            .is_some_and(|v| (v - 3.0).abs() < 1e-4);
+        if !already_xess {
+            if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::FrameGenerator)
+                && let Some(idx) = o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case("xess"))
+            {
+                o.wanted = Some(idx);
+            }
+            if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::FrameGeneration) {
+                let target_val = f64::from(env_xess - 1);
+                if let Some(idx) = o.def.choices.iter().position(|c| (c.value - target_val).abs() < 1e-4) {
+                    o.wanted = Some(idx);
+                }
+            }
         }
     }
     for o in &mut opts {

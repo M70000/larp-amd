@@ -221,36 +221,32 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// Also forwards `0..=5` to Intel XeSS FG (`crate::xefg::ask`) for live
+/// switching when Intel's swap chain presents.
 pub fn ask(count: u32) -> u32 {
+    crate::xefg::ask(count);
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
-/// can generate, else FSR), from any thread at any time; taken at the
-/// title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 Intel XeSS; `None`: the default,
+/// DLSS where it can generate, else FSR), from any thread at any time; taken
+/// at the title's next present (switching to/from XeSS takes effect on next
+/// start so its proxy swap chain can be created).
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1 | 2)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    let code = match which {
+        Some(n @ (1 | 2 | 3)) => n,
+        _ => 0,
+    };
+    ASKED_GENERATOR.store(code, Relaxed);
+    crate::xefg::ask_selected(code == 3);
 }
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    // Intel's swap chain generates in this run (`crate::xefg`, chosen in the launcher at the start): the F10 entries
-    // for frame generation wait until a run without it.
-    if crate::xefg::presents() {
-        return match crate::xefg::status() {
-            Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
-            }
-            None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
-        };
+    if crate::xefg::presents() || ASKED_GENERATOR.load(Relaxed) == 3 {
+        return crate::xefg::status_line();
     }
     let asked = asked();
     if asked == 0 {
@@ -303,6 +299,9 @@ fn asked() -> u32 {
 
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
+        return (Generator::Fsr, 0);
+    }
     let generator = chosen();
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
@@ -592,7 +591,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::on() {
+    if generated_each() == 0 && !crate::xefg::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");

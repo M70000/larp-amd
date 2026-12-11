@@ -14,8 +14,9 @@
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -141,21 +142,71 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
+/// Maximum generated frames supported by XeMFG (5 generated = 6x total output).
+pub const MAX_GENERATED: u32 = 5;
+
+/// `LARP_XESS_FG` environment multiplier (`2..=6`; `0` when unset/off).
+pub fn env_asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_XESS_FG")
+            .ok()
+            .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
+            .filter(|n| (2..=MAX_GENERATED + 1).contains(n))
+            .unwrap_or(0)
+    })
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+/// Whether `frame_generator = xess` was chosen via `settings.ini` or F10.
+static SELECTED: AtomicBool = AtomicBool::new(false);
+/// Requested generated frames (`0` = off, `1..=5` = 2x..6x; `u32::MAX` = not yet set by settings).
+static ASKED_GENERATED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Whether XeMFG runtime unlock succeeded on the loaded `libxess_fg.dll` + `libxell.dll`.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+/// Highest total multiplier supported by the live swap chain (e.g. `6` when unlocked, `2` stock non-Intel).
+static MAX_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
+
+/// Selects or deselects Intel XeSS as the active frame generator (`frame_generator = xess`).
+/// Called from `settings::load()` before swap-chain creation and live from the F10 menu.
+pub fn ask_selected(selected: bool) {
+    SELECTED.store(selected, Release);
+}
+
+/// Returns whether Intel XeSS is currently selected as the frame generator.
+pub fn selected() -> bool {
+    SELECTED.load(Acquire) || env_asked() > 0
+}
+
+/// Sets the requested number of generated frames (`0` = off, `1..=5` = 2x..6x) live.
+pub fn ask(generated: u32) {
+    ASKED_GENERATED.store(generated.min(MAX_GENERATED), Release);
+}
+
+/// Current requested generated frames (`0` = off, `1..=5` = 2x..6x).
+pub fn asked_generated() -> u32 {
+    let live = ASKED_GENERATED.load(Acquire);
+    if live != u32::MAX {
+        live
+    } else {
+        env_asked().saturating_sub(1)
+    }
+}
+
+/// XeSS frame generation is chosen for this run (swap chain is created through Intel's proxy).
 pub(crate) fn on() -> bool {
-    asked() > 0
+    selected()
+}
+
+/// XeSS swap chain is live AND currently asked to generate frames (`2x..=6x`), so the upscaler
+/// dispatch should copy depth and motion vectors for it.
+pub(crate) fn wants_inputs() -> bool {
+    presents() && asked_generated() > 0
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
-    PRESENTS.load(Relaxed)
+    PRESENTS.load(Acquire)
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
@@ -170,9 +221,337 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// Human-readable status for the F10 menu.
+pub fn status_line() -> String {
+    let version = VERSION.get().map_or("?", String::as_str);
+    if !presents() {
+        if selected() {
+            return "Intel XeSS selected — restart the game to activate the XeSS swap chain.".to_owned();
+        }
+        return String::new();
+    }
+    let generated = asked_generated();
+    if generated == 0 {
+        return format!("Intel XeSS {version} ready (off — pick 2x to 6x above to enable live).");
+    }
+    let most = MAX_MULTIPLIER.load(Relaxed);
+    let unlocked = UNLOCKED.load(Relaxed);
+    let mut line = match status() {
+        Some((v, shown)) => {
+            if unlocked {
+                format!("Intel XeSS {v} {shown}x active (XeMFG unlocked up to {most}x).")
+            } else {
+                format!("Intel XeSS {v} {shown}x active.")
+            }
+        }
+        None => {
+            if !crate::dlss::on() {
+                format!("Intel XeSS {version} waiting — enable FSR, DLSS, or XeSS upscaling.")
+            } else {
+                format!("Intel XeSS {version} ({}x asked) waiting for upscaler frames.", generated + 1)
+            }
+        }
+    };
+    if most > 0 && generated + 1 > most {
+        line.push_str(&format!(" Capped at {most}x on this runtime."));
+    }
+    line
+}
+
+fn resolve_xess_dir() -> Result<PathBuf, String> {
+    if let Ok(p) = std::env::var("LARP_XESS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for candidate in [parent.join("xess"), parent.to_path_buf()] {
+            if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found in bin\\xess)".to_owned())
+}
+
+// Verified in-memory XeMFG unlocker for Intel XeSS SDK 3.0.2 (`libxess_fg.dll` 1.3.1.78 /
+// `libxell.dll` 1.3.2.10), adapted from dashdogy/MFG-Unlocker (`host_unlock.cpp`, MIT):
+//   - Unlocks 2x..6x on AMD/NVIDIA/Intel using Intel's built-in universal DX12 shader model
+//     (`fg_keep_2x_model`, zero proprietary shader blobs).
+//   - Disables 100-350 ms pipeline re-initialization when switching multipliers live in F10
+//     (`fg_live_count_no_reinit`).
+//   - Expands XeFG's internal generated-output ring from 1 to 2 entries so batch k+1 generates
+//     while batch k presents (`fg_output_ring`).
+//   - Bypasses XeFG's aggressive 45.6-deg camera-turn scene-cut heuristic that freezes/jumps on
+//     fast mouse turns (`fg_scene_decision`; real game cuts still pass `reset_history = 1`).
+// Every site is verified for module ownership, committed RX image protection, and exact original
+// bytes before writing; any mismatch cleanly aborts and restores original bytes.
+mod xemfg_unlock {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PatchSite {
+        pub name: &'static str,
+        pub is_fg: bool,
+        pub rva: usize,
+        pub verify: &'static [u8],
+        pub patch_offset: usize,
+        pub replacement: &'static [u8],
+    }
+
+    /// The 6 core XeMFG unlock sites for `libxess_fg.dll` 1.3.1.78 + `libxell.dll` 1.3.2.10
+    /// (max 5 generated frames = 6x).
+    pub(super) const CORE_SITES_FG78: &[PatchSite] = &[
+        // mov dword ptr [rdi+16Ch], 1 -> 5
+        PatchSite {
+            name: "fg_override_clamp",
+            is_fg: true,
+            rva: 0x1A45C2,
+            verify: &[0xC7, 0x87, 0x6C, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+            patch_offset: 6,
+            replacement: &[0x05],
+        },
+        // mov ebx, 3 -> 5
+        PatchSite {
+            name: "fg_default_ceiling",
+            is_fg: true,
+            rva: 0x1A517D,
+            verify: &[0xBB, 0x03, 0x00, 0x00, 0x00],
+            patch_offset: 1,
+            replacement: &[0x05],
+        },
+        // mov eax, 1 -> 5 (xefgSwapChainGetProperties max_supported_interpolations)
+        PatchSite {
+            name: "fg_reported_maximum",
+            is_fg: true,
+            rva: 0x20973B,
+            verify: &[0xB8, 0x01, 0x00, 0x00, 0x00],
+            patch_offset: 1,
+            replacement: &[0x05],
+        },
+        // je +09 -> jmp +06 (keep built-in universal model for >1 generated frames)
+        PatchSite {
+            name: "fg_keep_2x_model",
+            is_fg: true,
+            rva: 0x1A5DE4,
+            verify: &[0x74, 0x09, 0x80, 0x79, 0x64, 0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3],
+            patch_offset: 0,
+            replacement: &[0xEB, 0x06],
+        },
+        // cmp eax, 1 / cmp edx, 1 -> 0 (avoid 100-350 ms pipeline re-init on live multiplier change)
+        PatchSite {
+            name: "fg_live_count_no_reinit",
+            is_fg: true,
+            rva: 0x21B86B,
+            verify: &[0x83, 0xF8, 0x01, 0x74, 0x0F, 0x83, 0xFA, 0x01, 0x74, 0x0A],
+            patch_offset: 0,
+            replacement: &[0x83, 0xF8, 0x00, 0x74, 0x0F, 0x83, 0xFA, 0x00, 0x74, 0x0A],
+        },
+        // libxell.dll: xellSetGeneratedFramesCount cmp ebx, 3 -> 5
+        PatchSite {
+            name: "ll_generated_frames_gate",
+            is_fg: false,
+            rva: 0x00D1C9,
+            verify: &[0x83, 0xFB, 0x03, 0x76, 0x07],
+            patch_offset: 2,
+            replacement: &[0x05],
+        },
+    ];
+
+    /// Expands XeFG's generated-output ring from 1 to 2 entries so GPU generation overlaps present pacing.
+    pub(super) const OUTPUT_RING_FG78: PatchSite = PatchSite {
+        name: "fg_output_ring_2",
+        is_fg: true,
+        rva: 0x207928,
+        verify: &[
+            0x49, 0x8D, 0x9F, 0x08, 0x01, 0x00, 0x00,
+            0x48, 0xC7, 0x43, 0x08, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0xCB, 0xE8,
+        ],
+        patch_offset: 11,
+        replacement: &[0x02],
+    };
+
+    /// Disables XeFG's 45.6-deg camera-turn false scene-cut detector (`xor eax, eax; ret; nop`).
+    pub(super) const SCENE_DECISION_FG78: PatchSite = PatchSite {
+        name: "fg_scene_decision_off",
+        is_fg: true,
+        rva: 0x18A300,
+        verify: &[0x48, 0x83, 0xEC, 0x48, 0xF3, 0x0F, 0x10, 0x6A, 0x08, 0x0F, 0x57, 0xC0],
+        patch_offset: 0,
+        replacement: &[0x31, 0xC0, 0xC3, 0x90],
+    };
+
+    struct VerifiedSite {
+        site: PatchSite,
+        patch_ptr: *mut u8,
+        prior_protect: u32,
+        original: Vec<u8>,
+    }
+
+    unsafe fn verify_site(fg: *mut c_void, xell: *mut c_void, site: PatchSite) -> Result<VerifiedSite, String> {
+        let module = if site.is_fg { fg } else { xell };
+        if module.is_null() {
+            return Err(format!("{}: null module", site.name));
+        }
+        let base = module as usize;
+        let addr = base.checked_add(site.rva).ok_or_else(|| format!("{}: rva overflow", site.name))?;
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: `info` is valid writable memory of size `MEMORY_BASIC_INFORMATION`.
+        let queried = unsafe {
+            VirtualQuery(addr as *const c_void, info.as_mut_ptr(), size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if queried != size_of::<MEMORY_BASIC_INFORMATION>() {
+            return Err(format!("{}: VirtualQuery failed", site.name));
+        }
+        // SAFETY: `VirtualQuery` succeeded.
+        let info = unsafe { info.assume_init() };
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.AllocationBase != module
+            || info.State != MEM_COMMIT
+            || info.Type != MEM_IMAGE
+            || info.Protect != PAGE_EXECUTE_READ
+            || addr.saturating_add(site.verify.len()) > region_end
+        {
+            return Err(format!("{}: ownership/protection mismatch", site.name));
+        }
+        // SAFETY: verified committed readable image memory within module bounds.
+        let actual = unsafe { std::slice::from_raw_parts(addr as *const u8, site.verify.len()) };
+        if actual != site.verify {
+            return Err(format!("{}: unexpected bytes", site.name));
+        }
+        let patch_ptr = (addr + site.patch_offset) as *mut u8;
+        let original = site.verify[site.patch_offset..site.patch_offset + site.replacement.len()].to_vec();
+        Ok(VerifiedSite { site, patch_ptr, prior_protect: info.Protect, original })
+    }
+
+    unsafe fn write_bytes(ptr: *mut u8, expected: &[u8], replacement: &[u8], prior: u32, name: &str) -> Result<(), String> {
+        // SAFETY: caller verified committed image memory.
+        let cur = unsafe { std::slice::from_raw_parts(ptr, expected.len()) };
+        if cur != expected {
+            return Err(format!("{name}: pre-write byte mismatch"));
+        }
+        let mut old_prot = 0u32;
+        // SAFETY: modifying protection on a verified image page.
+        if unsafe { VirtualProtect(ptr.cast(), replacement.len(), PAGE_EXECUTE_READWRITE, &mut old_prot) } == 0 {
+            return Err(format!("{name}: VirtualProtect RWX failed"));
+        }
+        // SAFETY: page is RWX and bounds were verified.
+        unsafe { std::ptr::copy_nonoverlapping(replacement.as_ptr(), ptr, replacement.len()) };
+        // SAFETY: flush icache for modified instruction bytes.
+        let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), ptr.cast(), replacement.len()) } != 0;
+        let mut tmp = 0u32;
+        // SAFETY: restore original page protection.
+        let restored = unsafe { VirtualProtect(ptr.cast(), replacement.len(), old_prot, &mut tmp) } != 0;
+        let mut now = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        let queried = unsafe {
+            VirtualQuery(ptr.cast(), now.as_mut_ptr(), size_of::<MEMORY_BASIC_INFORMATION>())
+        } == size_of::<MEMORY_BASIC_INFORMATION>();
+        let prot_ok = queried && unsafe { now.assume_init().Protect } == prior;
+        let readback = unsafe { std::slice::from_raw_parts(ptr, replacement.len()) };
+        if !flushed || !restored || !prot_ok || readback != replacement {
+            return Err(format!("{name}: post-write verification failed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(fg: *mut c_void, xell: *mut c_void, version: &super::Version) -> bool {
+        if std::env::var("AETOS_XEFG_UNLOCK").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+            tracing::info!("XeMFG unlock disabled via AETOS_XEFG_UNLOCK=0");
+            return false;
+        }
+        if (version.major, version.minor, version.patch) != (1, 3, 1) {
+            tracing::info!(
+                version = format_args!("{}.{}.{}", version.major, version.minor, version.patch),
+                "XeMFG unlock: skipping unrecognized libxess_fg version (expected 1.3.1 / SDK 3.0.2)"
+            );
+            return false;
+        }
+        let mut verified = Vec::with_capacity(CORE_SITES_FG78.len());
+        for &site in CORE_SITES_FG78 {
+            // SAFETY: live HMODULE handles returned by LoadLibraryExW.
+            match unsafe { verify_site(fg, xell, site) } {
+                Ok(v) => verified.push(v),
+                Err(why) => {
+                    tracing::warn!(why, "XeMFG unlock: verification failed; keeping stock Intel limits");
+                    return false;
+                }
+            }
+        }
+        let mut applied_count = 0usize;
+        for target in &verified {
+            // SAFETY: all sites verified above.
+            if let Err(why) = unsafe {
+                write_bytes(
+                    target.patch_ptr,
+                    &target.original,
+                    target.site.replacement,
+                    target.prior_protect,
+                    target.site.name,
+                )
+            } {
+                tracing::warn!(why, "XeMFG unlock: write failed, rolling back");
+                for prev in verified[..applied_count].iter().rev() {
+                    let _ = unsafe {
+                        write_bytes(
+                            prev.patch_ptr,
+                            prev.site.replacement,
+                            &prev.original,
+                            prev.prior_protect,
+                            prev.site.name,
+                        )
+                    };
+                }
+                return false;
+            }
+            applied_count += 1;
+        }
+
+        // Optional pacing polish: 2-entry output ring (unless AETOS_XEFG_RING_DEPTH=1).
+        let ring_ok = if !std::env::var("AETOS_XEFG_RING_DEPTH").is_ok_and(|v| v.trim() == "1") {
+            unsafe { verify_site(fg, xell, OUTPUT_RING_FG78) }
+                .and_then(|t| unsafe {
+                    write_bytes(t.patch_ptr, &t.original, t.site.replacement, t.prior_protect, t.site.name)
+                })
+                .is_ok()
+        } else {
+            false
+        };
+
+        // Optional fast-turn fix: bypass 45.6-deg scene-cut detector (unless AETOS_XEFG_SCENE_CUT=1).
+        let scene_ok = if !std::env::var("AETOS_XEFG_SCENE_CUT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
+            unsafe { verify_site(fg, xell, SCENE_DECISION_FG78) }
+                .and_then(|t| unsafe {
+                    write_bytes(t.patch_ptr, &t.original, t.site.replacement, t.prior_protect, t.site.name)
+                })
+                .is_ok()
+        } else {
+            false
+        };
+
+        tracing::info!(
+            max_multiplier = 6,
+            output_ring_2 = ring_ok,
+            scene_cut_bypass = scene_ok,
+            "XeMFG unlock applied to XeSS SDK 3.0.2 (2x-6x live switching enabled)"
+        );
+        true
+    }
+}
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let dir = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("LARP_XESS_PATH unset")?;
+    let dir = resolve_xess_dir()?;
+    let dir = dir.to_string_lossy();
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -197,6 +576,9 @@ fn load() -> Result<Api, String> {
     // SAFETY: room for the answer.
     if unsafe { get_version(&mut v) } == SUCCESS {
         let _ = VERSION.set(format!("{}.{}.{}", v.major, v.minor, v.patch));
+        if xemfg_unlock::apply(fg, xell, &v) {
+            UNLOCKED.store(true, Release);
+        }
     }
     Ok(Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
@@ -252,6 +634,10 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
+    /// Current interpolated frames configured on `fg` (`1..=max_interpolated`).
+    interpolated: u32,
+    /// Maximum interpolated frames reported by `xefgSwapChainGetProperties` (`1..=5`).
+    max_interpolated: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
@@ -392,21 +778,42 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let max_interpolated = props.max_supported_interpolations.clamp(1, MAX_GENERATED);
+    let initial_gen = asked_generated();
+    let interpolated = initial_gen.clamp(1, max_interpolated);
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
+        Ok(sc) => sc,
+        Err(e) => {
+            tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+            return None;
+        }
+    };
+    MAX_MULTIPLIER.store(max_interpolated.saturating_add(1), Release);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
-        asked = asked(),
-        most = props.max_supported_interpolations + 1,
-        multiplier = interpolated + 1,
+        asked = if initial_gen == 0 { 0 } else { initial_gen + 1 },
+        most = max_interpolated + 1,
+        multiplier = if initial_gen == 0 { 0 } else { interpolated + 1 },
+        unlocked = UNLOCKED.load(Relaxed),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
-    PRESENTS.store(true, Relaxed);
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        interpolated,
+        max_interpolated,
+        slept: None,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
-    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
+    PRESENTS.store(true, Release);
+    Some(swap_chain)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -447,6 +854,32 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let wanted_gen = asked_generated();
+    if wanted_gen == 0 {
+        // User turned Frame generation off live in F10: drop any queued input and pause cleanly.
+        let _ = crate::dlssfg::take_for_xefg();
+        set_enabled(api, r, false);
+        return None;
+    }
+    let target_interp = wanted_gen.clamp(1, r.max_interpolated);
+    if target_interp != r.interpolated {
+        // SAFETY: live XeFG context; with `fg_live_count_no_reinit` this switches instantaneously.
+        let rc = unsafe { (api.set_interpolated)(r.fg, target_interp) };
+        if rc == SUCCESS {
+            tracing::info!(
+                from = r.interpolated + 1,
+                to = target_interp + 1,
+                "XeSS frame generation: multiplier updated live"
+            );
+            r.interpolated = target_interp;
+        } else {
+            tracing::warn!(
+                code = rc,
+                wanted = target_interp + 1,
+                "XeSS frame generation: live multiplier change refused"
+            );
+        }
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -580,5 +1013,38 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xemfg_patch_sites_have_consistent_bounds() {
+        for site in xemfg_unlock::CORE_SITES_FG78
+            .iter()
+            .chain([&xemfg_unlock::OUTPUT_RING_FG78, &xemfg_unlock::SCENE_DECISION_FG78])
+        {
+            assert!(
+                site.patch_offset + site.replacement.len() <= site.verify.len(),
+                "site {} patch exceeds verified bytes",
+                site.name
+            );
+            let orig = &site.verify[site.patch_offset..site.patch_offset + site.replacement.len()];
+            assert_ne!(orig, site.replacement, "site {} replacement is a no-op", site.name);
+        }
+        assert_eq!(xemfg_unlock::CORE_SITES_FG78.len(), 6);
+    }
+
+    #[test]
+    fn live_asked_generated_clamps_to_max() {
+        ask(0);
+        assert_eq!(asked_generated(), 0);
+        ask(3);
+        assert_eq!(asked_generated(), 3);
+        ask(99);
+        assert_eq!(asked_generated(), MAX_GENERATED);
+        ask(0);
     }
 }

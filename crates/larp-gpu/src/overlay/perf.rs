@@ -676,7 +676,14 @@ mod sampler {
                     let (v, shown) = crate::xefg::status().unwrap_or_default();
                     (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
                 }
-                _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
+                _ if crate::xefg::presents() => (
+                    if crate::xefg::asked_generated() == 0 {
+                        "XeSS (off)".to_owned()
+                    } else {
+                        "XeSS (waiting)".to_owned()
+                    },
+                    Tone::Dim,
+                ),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
