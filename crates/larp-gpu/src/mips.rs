@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -575,7 +575,16 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let h = shape.as_deref().and_then(Hosted::for_handle);
+            // Pre-create the D3D12 host texture on `larp-mips-textures` immediately
+            // while dstorage reads + detiles (5-20 ms head start) so Host::mips_send
+            // does not stall on D3D12MA::CreateResource (larpcity #3092).
+            if let Some(ref hosted) = h {
+                made_ahead(hosted);
+            }
+            (h, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1082,6 +1091,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1125,6 +1137,115 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), on one dedicated `larp-mips-textures` thread
+/// so `D3D12MA` allocations never contend across storage workers or stall the
+/// submit thread (larpcity #3092).
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        hosted.not_given_early();
+    }
+}
+
+/// Makes the texture of one given to [`made_ahead`], on its thread.
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with();
+        return;
+    }
+    let room = hosted
+        .bytes_estimate()
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+    if !room {
+        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
+}
+
+/// Textures that wait to be made early, or made early wait for their
+/// drain, at most ([`made_ahead`]).
+const EARLY_MOST: u64 = 512;
+
+/// Bytes of textures made early and waiting for their drain, at most
+/// ([`made_ahead`]). Under 1% of an 8 GB card.
+const EARLY_BYTES_MOST: u64 = 64 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Queued,
+    Full,
+    Stopped,
+}
+
+/// Work given from any thread and done on one thread of its own, in the
+/// order given, with at most a set number waiting ([`made_ahead`]).
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1739,9 +1860,10 @@ impl Store {
 }
 
 /// Budget threshold below which [`kept_limit`] enforces the tight 128–512 MiB
-/// kept-mip ceiling: keeps memory savings on 8–12 GB cards without causing
-/// 300–600 ms streaming thrash hitches on 16–24 GB cards.
-const KEPT_CEILING_BELOW: u64 = 14 << 30;
+/// kept-mip ceiling: protects 8–12 GB cards (~7.5–11.2 GiB target) without
+/// guillotining the mip cache on 16+ GB cards when Windows dynamically dips
+/// DXGI budget from ~15.5 GiB down to ~13.2 GiB (target ~12.4 GiB).
+const KEPT_CEILING_BELOW: u64 = 11 << 30;
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
@@ -1772,6 +1894,93 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod ahead_tests {
+    use super::{Ahead, Given};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    #[test]
+    fn work_given_from_many_threads_is_done_on_one_in_each_givers_order() {
+        let done: Arc<Mutex<Vec<(std::thread::ThreadId, usize, usize)>>> = Arc::default();
+        let (finished, all_done) = mpsc::channel();
+        let ahead = {
+            let done = done.clone();
+            Ahead::start("ahead-test", 16 * 200, move |(giver, n): (usize, usize)| {
+                let mut done = done.lock().unwrap();
+                done.push((std::thread::current().id(), giver, n));
+                if done.len() == 16 * 200 {
+                    finished.send(()).unwrap();
+                }
+            })
+            .expect("a thread")
+        };
+        let ahead = Arc::new(ahead);
+        let givers: Vec<_> = (0..16)
+            .map(|giver| {
+                let ahead = ahead.clone();
+                std::thread::spawn(move || {
+                    for n in 0..200 {
+                        assert_eq!(ahead.give((giver, n)), Given::Queued);
+                    }
+                    std::thread::current().id()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        all_done.recv_timeout(std::time::Duration::from_secs(10)).expect("all done");
+        let done = done.lock().unwrap();
+        assert_eq!(done.len(), 16 * 200);
+        let worker = done[0].0;
+        assert!(done.iter().all(|&(t, _, _)| t == worker), "all on one thread");
+        assert!(!givers.contains(&worker) && worker != std::thread::current().id(), "not a giver's thread");
+        for giver in 0..16 {
+            let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
+            assert_eq!(order, (0..200).collect::<Vec<_>>(), "giver {giver} in order");
+        }
+    }
+
+    #[test]
+    fn past_the_most_waiting_a_thing_is_not_taken() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-most", 2, move |n: u32| {
+            wait.lock().unwrap().recv().unwrap();
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        let given: Vec<Given> = (0..8).map(|n| ahead.give(n)).collect();
+        let queued = given.iter().filter(|&&g| g == Given::Queued).count();
+        assert!((2..=3).contains(&queued), "{given:?}");
+        assert!(given[queued..].iter().all(|&g| g == Given::Full), "{given:?}");
+        for _ in 0..queued {
+            go.send(()).unwrap();
+        }
+        let ten = std::time::Duration::from_secs(10);
+        let got: Vec<u32> = (0..queued).map(|_| all_done.recv_timeout(ten).unwrap()).collect();
+        assert_eq!(got, (0..queued as u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_panic_in_the_work_does_not_stop_the_thread() {
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-panic", 4, move |n: u32| {
+            if n == 0 {
+                panic!("the work panics");
+            }
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        assert_eq!(ahead.give(0), Given::Queued);
+        assert_eq!(ahead.give(1), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(ahead.give(2), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 2);
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
@@ -1779,7 +1988,9 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(12 << 30, None), 512 << 20);
+        assert_eq!(kept_limit(10 << 30, None), (10 << 30) / 24);
+        assert_eq!(kept_limit(11 << 30, None), u64::MAX);
+        assert_eq!(kept_limit(12 << 30, None), u64::MAX);
         assert_eq!(kept_limit(14 << 30, None), u64::MAX);
         assert_eq!(kept_limit(u64::MAX, None), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
@@ -1805,9 +2016,18 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once per frame (`Host::mips_send`,
+/// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
+/// submission within the same frame.
 pub(crate) fn submission() {
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+        return;
+    }
+    if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -1927,6 +2147,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(ref h) = hosted {
+        made_ahead(h);
+    }
     let texture = l.texture;
     let range = Range {
         kind: Kind::Whole,
@@ -2646,7 +2869,16 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const EARLY_HELD_BYTES: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2716,6 +2948,34 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
+        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
+            let u = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
+                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
+                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                c[EARLY_HELD_BACK],
+                EARLY_BYTES_MOST >> 20,
+                c[EARLY_HELD_BYTES],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
+                u.count,
+                u.bytes as f64 / 1048576.0,
+                u.count_most,
+                u.bytes_most as f64 / 1048576.0,
+                waits as f64 / frames,
+                wait_ns as f64 / 1e3 / waits.max(1) as f64,
+                wait_most_ns as f64 / 1e3,
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));

@@ -30,6 +30,11 @@ Other AMD, NVIDIA, or Intel configurations are untested. Defaults, release compi
   - Separated foreground (4 dedicated workers) and background (1 worker) pipeline compilation threads; raised `DRAWN_CAP` to 12,000 (`LARP_DRAWN_CAP` override) and `DRAWN_AGE` to 20.
   - Sliced descriptor staging sweeps across frames, raised the resource reaper budget to 256 MiB, and removed per-draw COM/clone overhead in `draw.rs` and `host.rs`.
   - Merged 8-row macro-tile texture detile/tile fast path while preserving 3D thick mip chains.
+- **Fast texture streaming & mip responsiveness**
+  - DirectStorage 4-class priority scheduling (`Low / Normal / High / Realtime`, weights `1000 / 100 / 10 / 1`, port of `larpcity #4014`) so urgent close-up texture loads are no longer demoted to `High`.
+  - Raised default DirectStorage worker priority to `THREAD_PRIORITY_NORMAL` (`LARP_DSTORAGE_PRIORITY` override) so streaming workers stop starving behind `HIGHEST` recording/frame threads and `TIME_CRITICAL` audio/pacer threads, and raised default staging buffer floor to 64 MiB on 24+ GiB RAM systems (`LARP_DSTORAGE_STAGING_MB` override).
+  - Pre-creates streamed mip host textures ahead of `Host::mips_send` on a dedicated `larp-mips-textures` thread (`EARLY_MOST = 512`, `64 MiB` cap, port of `larpcity #3092`), gates `mips::submission()` once per frame (`larpcity #3035`), and replaces `Host::mips_send`'s `O(N)` scan and per-op barriers with `O(1)` `FastMap` + wave-batched `ResourceBarrier` (`larpcity #4404`).
+  - Lowered `kept_limit()`'s tight 128-512 MiB ceiling threshold from 14 GiB to 11 GiB so Windows 11 DXGI budget dips on 16 GB GPUs (~13.2-15.5 GiB) no longer wipe the kept-mip cache mid-drive.
 - **Audio crackling fixes (GIMZZY / vodka suite)**
   - `x86_64` MXCSR `FTZ+DAZ` denormal flushing on title and audio worker threads (`LARP_DENORMALS=keep` opt-out) to eliminate subnormal stalls in the mixer, DSP reverb, and XMA/Opus decoders.
   - 2 partitioned XMA decoder workers elevated to `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"` (`LARP_AUDIO_PRIORITY=0` opt-out).
@@ -53,11 +58,19 @@ Other AMD, NVIDIA, or Intel configurations are untested. Defaults, release compi
 
 ## Setup & Usage
 
-The binary keeps the `larp.exe` filename so it drops directly into an existing runtime directory without breaking `cache\`, `data\` saves, `options.ini`, or `settings.ini`.
+Aetos keeps the `larp.exe` filename and is packaged as a **drop-in update** over an existing `larp-amd` runtime folder (third-party vendor SDK DLLs like `D3D12Core.dll`, `SDL3.dll`, `fsr\*.dll`, and `xess\*.dll` are not redistributed inside Aetos releases).
 
-1. Place the compiled `larp.exe` inside your existing runtime `bin\` folder (alongside `shader-replace\`, `fsr\`, `dlss\`, and `D3D12\`).
-2. Keep your existing `options.ini`, `settings.ini`, `cache\`, and `data\` folders intact (existing shader and pipeline caches remain valid).
-3. Launch as usual. Avoid external RAM-trimming utilities while running; aggressive working-set trimming causes severe hitching.
+**First-time setup:**
+
+1. Download a base `larp-amd` release archive (for `series-x.cmd`, `bin\launch.ps1`, `bin\D3D12\`, `bin\SDL3.dll`, `bin\fsr\`, `bin\xess\`, and `bin\shader-replace\`) and extract it to a folder of your choice.
+2. Download the latest `Aetos-*-win64.zip` from [GitHub Releases](https://github.com/M70000/larp-amd/releases) and extract it over that folder (replacing `bin\larp.exe`, `bin\launcher.ps1`, and `launcher.cmd`).
+3. Run `launcher.cmd`, select your game folder (`game_scarlett_master.exe`), adjust settings/mods, and click **Start game**.
+
+**Updating an existing installation:**
+
+1. Extract `Aetos-*-win64.zip` over your runtime folder (or replace `bin\larp.exe` directly).
+2. Keep your existing `options.ini`, `settings.ini`, `mods.ini`, `cache\`, and `data\` folders intact (existing shader and pipeline caches remain valid).
+3. Avoid external RAM-trimming utilities while running; aggressive working-set trimming causes severe hitching.
 
 **Hotkeys:**
 

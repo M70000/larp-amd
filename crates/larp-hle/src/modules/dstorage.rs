@@ -244,10 +244,34 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Default staging floor by installed RAM: 64 MiB on 24+ GiB hosts (where
+/// `GlobalMemoryStatusEx` reports `>= 23` GiB) so concurrent workers do not
+/// stall on HoL staging caps during fast city driving; 32 MiB otherwise.
+fn default_staging_bytes(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 23 => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+/// Parses `LARP_DSTORAGE_PRIORITY` (-2..=2). Defaults to `0` (`THREAD_PRIORITY_NORMAL`)
+/// so texture-streaming workers stay below `HIGHEST` (+2) frame/recording threads and
+/// `TIME_CRITICAL` (+15) audio/pacer threads without starving at `BELOW_NORMAL` (-1).
+fn priority_from(raw: Option<&str>) -> i32 {
+    raw.and_then(|s| s.trim().parse::<i32>().ok())
+        .map_or(0, |p| p.clamp(-2, 2))
+}
+
+fn worker_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_from(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
-    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
+    let effective = staging_override()
+        .unwrap_or_else(|| u64::from(size).max(default_staging_bytes(total_ram_gib())));
+    tracing::info!(requested_mb = size >> 20, effective_mb = effective >> 20, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
     }
@@ -428,7 +452,7 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -458,9 +482,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; 4],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; 4],
 }
 
 /// A queue's requests in the scheduler.
@@ -560,12 +584,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| default_staging_bytes(total_ram_gib())),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; 4],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; 4],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -581,15 +605,21 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, i))
+                    .spawn(move || work(scheduler, i, priority))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            priority,
+            staging_mb = scheduler.lock().staging >> 20,
+            "dstorage: workers started"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -623,15 +653,17 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker, the `number`th: runs the next read of the most deserving
 /// queue.
-fn work(scheduler: &'static Scheduler, number: usize) {
+fn work(scheduler: &'static Scheduler, number: usize, priority: i32) {
     WORKER.set(Some(number));
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if priority != 0 {
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -822,7 +854,8 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (larpcity #4014).
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1576,9 +1609,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; 4],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; 4],
         }
     }
 
@@ -1603,7 +1636,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(test_req(source_size, ZLIB), None));
         lanes.submit(id);
     }
 
@@ -1766,6 +1799,47 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes_and_realtime_wins_after_high() {
+        assert_eq!(Lane::new(-2, 8).class, 0);
+        assert_eq!(Lane::new(-1, 8).class, 0);
+        assert_eq!(Lane::new(0, 8).class, 1);
+        assert_eq!(Lane::new(1, 8).class, 2);
+        assert_eq!(Lane::new(2, 8).class, 3);
+        assert_eq!(Lane::new(5, 8).class, 3);
+
+        let mut lanes = test_lanes(64 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8)); // HIGH
+        lanes.lanes.insert(2, Lane::new(1, 8)); // HIGH
+        lanes.lanes.insert(3, Lane::new(2, 8)); // REALTIME
+
+        push_read(&mut lanes, 1, 1 << 20);
+        push_read(&mut lanes, 2, 1 << 20);
+        let first = lanes.start().expect("first high request");
+        assert_eq!(first.lane, 1);
+
+        // Urgent REALTIME request arrives after HIGH advanced its clock by 10x.
+        push_read(&mut lanes, 3, 1 << 20);
+        let next = lanes.start().expect("realtime preempts second high");
+        assert_eq!(next.lane, 3);
+        lanes.finish(&first, Ok(()));
+        lanes.finish(&next, Ok(()));
+    }
+
+    #[test]
+    fn worker_priority_and_staging_floor_defaults() {
+        assert_eq!(priority_from(None), 0);
+        assert_eq!(priority_from(Some("bad")), 0);
+        assert_eq!(priority_from(Some("-1")), -1);
+        assert_eq!(priority_from(Some("-5")), -2);
+        assert_eq!(priority_from(Some("9")), 2);
+        assert_eq!(default_staging_bytes(Some(15)), 32 << 20);
+        assert_eq!(default_staging_bytes(Some(16)), 32 << 20);
+        assert_eq!(default_staging_bytes(Some(23)), 64 << 20);
+        assert_eq!(default_staging_bytes(Some(31)), 64 << 20);
+        assert_eq!(default_staging_bytes(None), 32 << 20);
     }
 }
 
